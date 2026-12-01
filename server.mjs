@@ -52,7 +52,7 @@ import { parseAllowedHosts, parseAuthority, matchesDeclared, evaluateOriginGate,
 import { classifyToolRequest, countDeclaredTools } from "./lib/tool-support.mjs";
 import { isUpstreamRateLimit, retryAfterSeconds } from "./lib/upstream-errors.mjs";
 import { listUnhonouredFields, CACHE_KEY_ONLY, cliEffort } from "./lib/unhonoured-fields.mjs";
-import { summarizeResultUsage, summarizeRateLimitEvent } from "./lib/cli-usage.mjs";
+import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage } from "./lib/cli-usage.mjs";
 import { selectCredential } from "./lib/credential-source.mjs";
 import { validateTools, extractBridgeToolUses, extractAssistantText, toolUsesToOpenAI, renderToolTurn,
          endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX, buildBridgeConfig } from "./lib/tool-calling.mjs";
@@ -367,8 +367,19 @@ function parseStreamJsonEvent(event, sawTextDelta) {
     // the message ended, not why. A message that ends for any other reason must not end a tool
     // turn early, and this predicate fires on POSITIVE evidence rather than on the absence of more
     // blocks.
-    if (inner?.type === "message_delta" && inner.delta?.stop_reason === "tool_use") {
-      return { toolTurnEnd: true };
+    // #530: these two events also carry the message's token counts, and on a tool turn they are
+    // the only place the counts exist, because that spawn is ended before its `result` event.
+    // Measured on 2.1.333 (tool lane, --include-partial-messages): `message_start` has them in
+    // `message.usage`, and `message_delta` repeats them in `usage` with the final `output_tokens`.
+    // With no recognisable usage both return exactly what they returned before.
+    if (inner?.type === "message_start") {
+      const messageUsage = summarizeResultUsage(inner.message?.usage);
+      return messageUsage ? { messageUsage, messageStart: true } : null;
+    }
+    if (inner?.type === "message_delta") {
+      const messageUsage = summarizeResultUsage(inner.usage);
+      if (inner.delta?.stop_reason === "tool_use") return messageUsage ? { toolTurnEnd: true, messageUsage } : { toolTurnEnd: true };
+      return messageUsage ? { messageUsage } : null;
     }
     // Other stream_event sub-types (content_block_start, message_stop, etc.) — consumed
     return null;
@@ -2484,6 +2495,7 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
     let sawTextDelta = false;
     let resultEventSeen = false;
     let resultUsage = null; // #512
+    let messageUsage = null; // #530: the latest message's counts, from message_start / message_delta
     let stderr = "";
     // ADR 0022: set when the model called a bridged tool. The spawn is ended on purpose at that
     // point, so `close` must read this BEFORE treating a non-zero exit as a failure.
@@ -2538,6 +2550,12 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
       for (const event of events) {
         const parsed = parseStreamJsonEvent(event, sawTextDelta);
         if (!parsed) continue;
+        // #530: kept for a tool turn, which never sees `result`. message_start opens a new message;
+        // message_delta refines the one in progress.
+        if (parsed.messageUsage) {
+          messageUsage = parsed.messageStart ? parsed.messageUsage : { ...(messageUsage || {}), ...parsed.messageUsage };
+          if (!parsed.toolTurnEnd) continue;
+        }
         if (parsed.toolUses) {
           // Only a tool-bridge spawn acts on these. A spawn with no bridge cannot legitimately emit
           // an mcp__ocp__ call, but the parser is shared and a fake can, so the guard is here where
@@ -2675,7 +2693,8 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
         recordModelSuccess(cliModel, elapsed);
         breakerRecordSuccess(cliModel);
         noteAuthVerifiedByRequest();
-        logEvent("info", "claude_ok", { model: cliModel, chars: toolText.length, elapsed, toolCalls: toolCalls.length, session: convId ? convId.slice(0, 12) + "..." : "none" });
+        logEvent("info", "claude_ok", { model: cliModel, chars: toolText.length, elapsed, toolCalls: toolCalls.length, session: convId ? convId.slice(0, 12) + "..." : "none", ...(messageUsage || {}) });
+        if (opts.usageOut) opts.usageOut.usage = toOpenAIUsage(messageUsage); // #530
         resolve({ toolCalls, text: toolText });
         return;
       }
@@ -2690,6 +2709,7 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
         breakerRecordSuccess(cliModel);
         noteAuthVerifiedByRequest(); // #308: a completed request is conclusive evidence the credential works
         logEvent("info", "claude_ok", { model: cliModel, chars: assembledText.length, elapsed, session: convId ? convId.slice(0, 12) + "..." : "none", ...(resultUsage || {}) });
+        if (opts.usageOut) opts.usageOut.usage = toOpenAIUsage(resultUsage || messageUsage); // #530
         resolve(assembledText);
       }
     });
@@ -3280,6 +3300,7 @@ async function callClaudeStreaming(model, messages, conversationId, res, authInf
           id, object: "chat.completion.chunk", created, model,
           choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
         }, hb);
+        sendUsageChunk(res, id, created, model, toOpenAIUsage(resultUsage), hb); // #530
         if (!res.writableEnded && !res.destroyed) {
           res.write("data: [DONE]\n\n");
           res.end();
@@ -3734,18 +3755,33 @@ function respondUpstreamError(res, err) {
   return jsonResponse(res, 500, { error: { message: msg, type: "proxy_error" } });
 }
 
+// #530: OpenAI `stream_options.include_usage` (ChatCompletionStreamOptions). When the client set
+// it, every chunk carries `usage: null` and one extra chunk, with `choices: []` and the request's
+// usage, is sent before `data: [DONE]`. The flag rides on `res` because that is the one object
+// every stream writer already holds. Not set: every frame is byte-identical to before.
 function sendSSE(res, data, hb) {
   hb?.reset();
+  if (res._ocpIncludeUsage && data && data.object === "chat.completion.chunk" && !("usage" in data)) data = { ...data, usage: null };
   res.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
-function completionResponse(res, id, model, content) {
+// The extra chunk. Sent only when there is a real count. A response-cache hit, a structured-output
+// or TUI turn, and a spawn whose CLI reported nothing have none, and a made-up zero would tell a
+// client that sizes its context from this field that the prompt was empty.
+function sendUsageChunk(res, id, created, model, usage, hb) {
+  if (!res._ocpIncludeUsage || !usage || res.writableEnded || res.destroyed) return;
+  sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [], usage }, hb);
+}
+
+// `usage` is toOpenAIUsage()'s mapping of what the spawn's CLI reported, or null, in which case
+// the zeros stay as before (#530).
+function completionResponse(res, id, model, content, usage = null) {
   jsonResponse(res, 200, {
     id, object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   });
 }
 
@@ -3757,13 +3793,13 @@ function completionResponse(res, id, model, content) {
 // text the model wrote in the same message (or null), `toolCalls` is already in OpenAI shape
 // (arguments as a JSON string). finish_reason "tool_calls" is the whole point: it is the value a
 // client branches on, and the one that "stop" was silently standing in for before this ADR.
-function toolCallsResponse(res, id, model, content, toolCalls) {
+function toolCallsResponse(res, id, model, content, toolCalls, usage = null) {
   jsonResponse(res, 200, {
     id, object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message: { role: "assistant", content: content || null, tool_calls: toolCalls }, finish_reason: "tool_calls" }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   });
 }
 
@@ -3771,12 +3807,13 @@ function toolCallsResponse(res, id, model, content, toolCalls) {
 // permitted to arrive in pieces; one chunk carrying each call whole, with its index, is a valid
 // instance of that -- a client accumulates by index and sees exactly one piece. Text first, then
 // the calls, then the finish_reason, then [DONE]: the same order streamStringAsSSE uses.
-function streamToolCallsAsSSE(res, id, model, content, toolCalls) {
+function streamToolCallsAsSSE(res, id, model, content, toolCalls, usage = null) {
   const created = Math.floor(Date.now() / 1000);
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no" });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant", content: content || null }, finish_reason: null }] });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { tool_calls: toolCalls.map((c, i) => ({ index: i, ...c })) }, finish_reason: null }] });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+  sendUsageChunk(res, id, created, model, usage); // #530
   res.write("data: [DONE]\n\n");
   res.end();
 }
@@ -3806,7 +3843,7 @@ function streamRefusalAsSSE(res, id, model, refusal) {
 // Used by: (a) cache-hit replay on the streaming path; (b) TUI-mode streaming
 // (buffered response replayed as SSE so clients get the same wire format).
 // Behaviour is byte-for-byte identical to the original inline cache-replay block.
-function streamStringAsSSE(res, id, model, content) {
+function streamStringAsSSE(res, id, model, content, usage = null) {
   const created = Math.floor(Date.now() / 1000);
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no" });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] });
@@ -3816,6 +3853,7 @@ function streamStringAsSSE(res, id, model, content) {
     sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: codepoints.slice(i, i + CHUNK).join("") }, finish_reason: null }] });
   }
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+  sendUsageChunk(res, id, created, model, usage); // #530
   res.write("data: [DONE]\n\n");
   res.end();
 }
@@ -4492,18 +4530,19 @@ async function handleToolTurn(req, res, model, messages, conversationId, parsed,
   const promptChars = messages.reduce((a, m) => a + contentToText(m.content).length, 0);
   const mintId = () => `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
   try {
-    const r = await callClaude(model, messages, conversationId, req._authKeyName, res, { tools: parsed.tools, effort: cliEffort(parsed.reasoning_effort) });
+    const usageOut = {}; // #530: callClaude leaves what the spawn's CLI reported here
+    const r = await callClaude(model, messages, conversationId, req._authKeyName, res, { tools: parsed.tools, effort: cliEffort(parsed.reasoning_effort), usageOut });
     const id = `chatcmpl-${randomUUID()}`;
     if (r && typeof r === "object" && Array.isArray(r.toolCalls)) {
       const calls = toolUsesToOpenAI(r.toolCalls, mintId);
-      if (stream) streamToolCallsAsSSE(res, id, model, r.text, calls);
-      else toolCallsResponse(res, id, model, r.text, calls);
+      if (stream) streamToolCallsAsSSE(res, id, model, r.text, calls, usageOut.usage);
+      else toolCallsResponse(res, id, model, r.text, calls, usageOut.usage);
       try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model, promptChars, responseChars: JSON.stringify(calls).length, elapsedMs: Date.now() - t0, success: true }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); }
       return;
     }
     const content = typeof r === "string" ? r : "";
-    if (stream) streamStringAsSSE(res, id, model, content);
-    else completionResponse(res, id, model, content);
+    if (stream) streamStringAsSSE(res, id, model, content, usageOut.usage);
+    else completionResponse(res, id, model, content, usageOut.usage);
     try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model, promptChars, responseChars: content.length, elapsedMs: Date.now() - t0, success: true }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); }
   } catch (err) {
     if (err instanceof RequestDisconnectedError) { try { res.end(); } catch {} return; }
@@ -4611,6 +4650,8 @@ async function handleChatCompletions(req, res) {
   // would hand cacheHash a function the day anyone widens that gate or moves this binding.
   const cacheModel = Object.hasOwn(MODEL_MAP, model) ? MODEL_MAP[model] : model;
   const stream = parsed.stream;
+  // #530: OpenAI `stream_options.include_usage`; read by sendSSE and sendUsageChunk.
+  res._ocpIncludeUsage = !!stream && parsed.stream_options?.include_usage === true;
 
   // Issue #311. OCP accepts `tools`/`tool_choice` and never reads them; `server.mjs` emits no
   // tool_calls at all. Under a permissive tool_choice that is spec-conformant — the model MAY call
@@ -5098,7 +5139,10 @@ async function handleChatCompletions(req, res) {
 
   // Select upstream based on TUI_MODE flag. With TUI_MODE===false (default),
   // upstreamCall===callClaude — identical to the pre-TUI code path.
-  const upstreamCall = TUI_MODE ? callClaudeTui : (m, msgs, c, k, r) => callClaude(m, msgs, c, k, r, { effort });
+  // #530: this request's own. A singleflight follower never runs the call, so it reports no usage,
+  // the same as a response-cache hit.
+  const usageOut = {};
+  const upstreamCall = TUI_MODE ? callClaudeTui : (m, msgs, c, k, r) => callClaude(m, msgs, c, k, r, { effort, usageOut });
 
   // Non-streaming path with stampede protection: wrap the upstream call in singleflight
   // when cache is enabled and a hash is present. Concurrent identical requests share
@@ -5125,7 +5169,7 @@ async function handleChatCompletions(req, res) {
       // rejection propagates and the RDE early-return in the catch below ends it quietly.
       (err) => err instanceof RequestDisconnectedError && !res.destroyed);
       const id = `chatcmpl-${randomUUID()}`;
-      completionResponse(res, id, model, content);
+      completionResponse(res, id, model, content, usageOut.usage);
       try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model, promptChars, responseChars: content.length, elapsedMs: Date.now() - t0Usage, success: true }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); }
       return;
     } catch (err) {
@@ -5148,7 +5192,7 @@ async function handleChatCompletions(req, res) {
   try {
     const content = await upstreamCall(model, messages, conversationId, req._authKeyName, res);
     const id = `chatcmpl-${randomUUID()}`;
-    completionResponse(res, id, model, content);
+    completionResponse(res, id, model, content, usageOut.usage);
     try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model, promptChars, responseChars: content.length, elapsedMs: Date.now() - t0Usage, success: true }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); }
   } catch (err) {
     // L1: disconnect-while-queued — same quiet non-error outcome as the singleflight

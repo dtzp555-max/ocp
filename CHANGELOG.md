@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- **`/v1/chat/completions` reports real token `usage`, and honours `stream_options.include_usage` (#530).** Class B.1: OpenAI chat completions, [`CompletionUsage`](https://github.com/openai/openai-openapi/blob/manual_spec/openapi.yaml), `ChatCompletionStreamOptions.include_usage` and the `usage` field of `CreateChatCompletionStreamResponse` (openai-openapi 2.3.0, read 2026-12-01), authorized by [ADR 0006](docs/adr/0006-openai-shim-scope.md). No field outside the specification is added.
+  - **Mapping** (`toOpenAIUsage` in `lib/cli-usage.mjs`): `prompt_tokens = inputTokens + cacheWriteTokens + cacheReadTokens`, `completion_tokens = outputTokens`, `total_tokens` is their sum, and `prompt_tokens_details.cached_tokens = cacheReadTokens`. The count includes the CLI's own overhead (its system prompt and tool schema), so it is larger than what the client sent.
+  - **Tool turns** are included. Their spawn is ended before its `result` event, so the counts are read from the `message_start` and `message_delta` events that `--include-partial-messages` emits before that point (measured on CLI 2.1.333; `message_delta` carries the final `output_tokens`). The tool turn's `claude_ok` log line now carries `inputTokens`, `outputTokens`, `cacheWriteTokens` and `cacheReadTokens` as well.
+  - **Streaming.** With `stream_options: {"include_usage": true}` every chunk carries `usage: null` and one extra chunk with `choices: []` and the request's `usage` is sent before `data: [DONE]`. Without it the stream is unchanged: no chunk has a `usage` key.
+  - **Still 0**, and no usage chunk: a response-cache hit (it spent nothing upstream), a structured-output request, TUI mode, and a spawn whose CLI reported no usage. README § "`usage` and `stream_options.include_usage`" lists them.
+  - No B.2 response key-set change.
+
 ### Changed
 
 - **Trim advertised models to the latest per family (`models.json`) and decouple the `/usage` probe (`server.mjs`).** Class Hybrid (`GET /v1/models` Class B.1, OpenAI "List models" + ADR 0003/0006; outbound `/v1/messages` `/usage` probe Class A, `cli.js vE4`). `models[]` now exposes only the 4 latest models (`claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`), pointing `aliases.haiku` at `claude-haiku-5-5` and routing all 11 retired model IDs to each family's latest model via `legacyAliases`. `fetchUsageFromApi()` now pins internal constant `USAGE_PROBE_MODEL = "claude-haiku-4-5-20251001"` instead of reading `modelsConfig.aliases.haiku`, because re-measurement on 2026-11-27 (5h utilization 0.14) confirmed `claude-haiku-5-5` still returns `429` without `anthropic-ratelimit-*` headers on bare `max_tokens: 1` probes while `claude-haiku-4-5-20251001` returns `200` with all 12 headers. Because all 4 exposed models have 1M windows, `FALLBACK_PROMPT_CHARS` and `GET /settings`'s un-overridden `maxPromptChars.value` move from `600000` to `3000000` (above the `PATCH /settings` max of `1000000`, which stays unchanged per ADR 0011). No B.2 response key-set change.

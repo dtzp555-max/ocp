@@ -235,7 +235,7 @@ The canonical list lives in [`models.json`](./models.json) — the single source
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/v1/models` | GET | List available models |
-| `/v1/chat/completions` | POST | Chat completion (streaming + non-streaming) |
+| `/v1/chat/completions` | POST | Chat completion (streaming + non-streaming). `usage` carries the CLI's token counts and `stream_options.include_usage` is honoured, see § "`usage` and `stream_options.include_usage`" |
 | `/health` | GET | Comprehensive health check (includes a `tui` block for TUI-mode drift/concurrency monitoring, an `auth` block — see § "What `auth.ok` means" — and `instanceName` — see § "Running more than one instance on a host") |
 | `/usage` | GET | Plan usage limits + per-model stats |
 | `/status` | GET | Combined overview (usage + health) |
@@ -269,6 +269,36 @@ OpenAI's [`reasoning_effort`](https://platform.openai.com/docs/api-reference/cha
 **These are not unwired fields, they are absent knobs.** `claude` exposes no `--max-tokens`, `--stop`, `--seed`, `--temperature` or `--top-p`; its only budget flags are `--max-budget-usd` (a dollar cap) and `--autocompact` (the context window, not the output). Honouring them would mean OCP post-processing the model's output.
 
 **`max_tokens` deserves a second look if you are using it for cost control** — it does not cap anything here. Use `--max-budget-usd` on the CLI side, or a per-key quota (§ API Keys), instead.
+
+### `usage` and `stream_options.include_usage`
+
+The `usage` object of a `/v1/chat/completions` response carries the token counts the spawned `claude` CLI reported for that request, in the shape of OpenAI's [`CompletionUsage`](https://github.com/openai/openai-openapi/blob/manual_spec/openapi.yaml) (#530). OCP adds the CLI's fields up and computes nothing else:
+
+| `usage` field | value |
+|---|---|
+| `prompt_tokens` | `inputTokens + cacheWriteTokens + cacheReadTokens`: everything the model processed as input, that is the uncached remainder plus what was written to and read from the prompt cache |
+| `completion_tokens` | `outputTokens` |
+| `total_tokens` | `prompt_tokens + completion_tokens` |
+| `prompt_tokens_details.cached_tokens` | `cacheReadTokens`: the part of `prompt_tokens` that was read from the prompt cache |
+
+The four names on the right are the `claude_ok` log fields of § "Per-request tokens and prompt-cache hits".
+
+**`prompt_tokens` includes the CLI's own overhead** (its system prompt and tool schema). It is what the model processed, and it is the only figure the CLI reports; it is not the size of what the client sent. Measured through OCP 3.42.0 on CLI 2.1.304 (#530): one 29-character user message reported `2 + 3929 + 12642 = 16573` input tokens on the first request and `2 + 0 + 16571 = 16573` on the second. The overhead is not a constant; it differs between CLI versions and between deployments. One deployment on CLI 2.1.334 (measured 2026-12-01) reported `prompt_tokens: 585`, of which 583 cached, for a short plain request, and `prompt_tokens: 1022`, of which 1020 cached, for a tool call.
+
+**Tool turns report a count too.** A tool turn's spawn is ended before its `result` event, so its counts are read from the message's own `message_start` and `message_delta` events, which arrive before that point. `message_delta` carries the final `output_tokens`. Measured on CLI 2.1.333.
+
+**`stream_options.include_usage`** (OpenAI [`ChatCompletionStreamOptions`](https://github.com/openai/openai-openapi/blob/manual_spec/openapi.yaml)). With `stream: true` and `stream_options: {"include_usage": true}`, every chunk carries `usage: null`, and one extra chunk with `choices: []` and the request's `usage` is sent last, before `data: [DONE]`. Without it (the field absent, `null`, or `include_usage: false`) the stream is what it was before: no chunk has a `usage` key and no chunk has empty `choices`.
+
+**Where `usage` is 0.** OCP reports a count only when a spawn's CLI reported one for this request. In the cases below the non-streaming response keeps `{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}`, and a stream with `include_usage` carries `usage: null` on every chunk and sends **no** usage chunk. So a zero means "not reported", never "the prompt was empty":
+
+| case | why |
+|---|---|
+| a response-cache hit, and a request that shared another request's spawn (§ Response Cache, singleflight) | this request spent nothing upstream, and replaying the original counts would overstate its cost and context use |
+| a structured-output request (`response_format`, `json_mode`), including a refusal | not wired; one such request can take several spawns |
+| TUI mode (`CLAUDE_TUI_MODE=true`) | the turn does not go through the `-p` event stream the counts are read from |
+| a spawn whose CLI reported no usage | there is nothing to report |
+
+A stream that fails or is cut off gets no usage chunk either.
 
 ### A `429` from `/v1/chat/completions` has two causes
 
@@ -511,7 +541,7 @@ Each spawn's cost is on its log lines in the proxy log (`~/.ocp/logs/proxy.log` 
 
 | event | fields | what they tell you |
 |---|---|---|
-| `claude_ok` | `inputTokens`, `outputTokens`, `cacheWriteTokens`, `cacheReadTokens` | The four counts from the CLI's `result.usage`. `inputTokens` is only the uncached remainder. The whole prompt is the sum of the three input fields. A conversation that re-writes itself into the cache on every call shows a large `cacheWriteTokens` and a `cacheReadTokens` that never grows (#512). Absent when the CLI reported no usage, for example on a tool turn, whose spawn is ended before its result event. |
+| `claude_ok` | `inputTokens`, `outputTokens`, `cacheWriteTokens`, `cacheReadTokens` | The four counts from the CLI's `result.usage`. `inputTokens` is only the uncached remainder. The whole prompt is the sum of the three input fields. A conversation that re-writes itself into the cache on every call shows a large `cacheWriteTokens` and a `cacheReadTokens` that never grows (#512). On a tool turn, whose spawn is ended before its result event, the counts come from the message's `message_start` / `message_delta` events instead (#530). Absent when the CLI reported no usage. The same counts are returned to the client as `usage`, see § "`usage` and `stream_options.include_usage`". |
 | `claude_spawned` | `systemPromptSha`, `toolsSha` (tool requests only), `blockCount` | The first 12 hex characters of sha256 of the system prompt and of the declared tools, plus the number of content blocks sent. The prompt cache matches tools, then system, then messages, in that order. So if a sha changes between two requests of one conversation, that layer invalidated everything after it. Content is never logged. |
 | `claude_stream_event` (`type: "rate_limit_event"`) | `info.status`, `info.rateLimitType`, `info.resetsAt`, `info.windows.<name>.utilization` | The CLI's own view of the subscription windows (`five_hour`, `seven_day`), per spawn. A shape OCP does not recognise is logged as the old 200-character `data` prefix instead. |
 
@@ -531,7 +561,7 @@ What this does not cover:
 - A conversation over the model's prompt budget keeps the text path's whole-message truncation. Once old messages are dropped, the start of the prompt shifts on every turn and nothing can cache.
 - A client that sends one tool result at a time within a single step extends the last block instead of appending one, so that one step misses.
 
-The fields are read from `claude` 2.1.280's event shapes. They are not a documented contract, so if a CLI upgrade removes them, the keys disappear from these lines rather than holding wrong values.
+The fields are read from `claude` 2.1.280's event shapes (the tool turn's `message_start` / `message_delta` usage from 2.1.333's). They are not a documented contract, so if a CLI upgrade removes them, the keys disappear from these lines rather than holding wrong values.
 
 ### All Commands
 
@@ -573,6 +603,7 @@ export CLAUDE_CACHE_TTL=300000   # cache responses for 5 minutes
 - Cache key = SHA-256 of one JSON document (`"v3"`, `<keyId or "anon">`, model, temperature, max_tokens, top_p, reasoning_effort, config epoch, structured-output descriptor, messages). Each message is hashed **whole** — `role`, `content`, `tool_calls`, `tool_call_id`, `name` and any other field the client sends — so two histories that differ only in a tool call's arguments never share a slot
 - **Per-key isolation** — different API keys never share cache entries; anonymous callers share one `anon` pool
 - Cache hits return instantly — no Claude CLI process spawned. **Streaming hits** are replayed as multiple SSE chunks (80 codepoints each), not one large delta, so incremental render is preserved
+- **A hit reports `usage` 0** — it spent nothing upstream, so the response's `usage` stays at zero and a stream with `stream_options.include_usage` gets no usage chunk (§ "`usage` and `stream_options.include_usage`")
 - **`cache_control` bypass** — a request carrying an Anthropic `cache_control` annotation (top-level or nested in `content[]`) skips OCP's cache entirely, so it doesn't interfere with Anthropic-side prompt caching
 - **Singleflight stampede protection** — concurrent identical cache-miss requests share one upstream `cli.js` spawn; followers receive byte-identical responses (non-streaming path only; streaming-path singleflight is a known TODO)
 - Multi-turn conversations (with `session_id`) are never cached; expired entries are reaped automatically every 10 minutes
@@ -607,6 +638,8 @@ When a structured request is detected, OCP:
 A reply that carries **more than one** top-level JSON value (e.g. `Schema: {…}` then `Answer: {…}`) is rejected as ambiguous rather than silently serving the first — OCP never serves an unvalidated or arbitrarily-chosen extraction.
 
 `message.content` for a structured request is the raw JSON string only — no fences, no reasoning, no wrapper. Non-structured requests are completely unaffected (normal conversational behaviour, streaming included). This is a Class B.1 endpoint extension authorized by ADR 0006; the pure logic lives in [`lib/structured-output.mjs`](./lib/structured-output.mjs) and is unit-tested in `test-features.mjs`.
+
+`usage` on a structured request is always 0, and a stream with `stream_options.include_usage` gets no usage chunk: the counts of its spawns are not reported to the client (§ "`usage` and `stream_options.include_usage`"). They are on the `claude_ok` log lines.
 
 **Caching & cost.** A structured request can cost up to `OCP_STRUCTURED_MAX_ATTEMPTS` metered `claude` spawns — each retry is a fresh spawn, burning subscription-window quota today and metered credits if the (currently **paused**) 2026-06-15 billing split re-lands (see the billing-policy status note in [How It Works](#how-it-works)) — so this feature adds cost-attack surface. Two guards bound it: (a) identical **concurrent** structured requests share one flight (single-flight dedup, so N callers ≠ N× spawns), and (b) when `CLAUDE_CACHE_TTL > 0`, a **validated** result is cached on a **structured-keyed** hash (the `response_format`/schema is folded into the key, so a JSON reply never collides with the conversational answer and different schemas never share a slot). A refusal is never cached. Operators concerned about cost can lower `OCP_STRUCTURED_MAX_ATTEMPTS` to `1` (no retries) or gate the surface behind per-key quotas (`/api/keys/:id/quota`).
 ## Images / Multimodal (Vision)

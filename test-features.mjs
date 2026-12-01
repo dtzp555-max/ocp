@@ -12,7 +12,7 @@ import { isLoopbackBind, openLanSafetyError, resolveSetupAuthMode } from "./lib/
 import { classifyToolRequest, countDeclaredTools } from "./lib/tool-support.mjs";
 import { isUpstreamRateLimit, retryAfterSeconds } from "./lib/upstream-errors.mjs";
 import { listUnhonouredFields, CACHE_KEY_ONLY, ALWAYS_UNHONOURED, cliEffort, CLI_EFFORT_LEVELS } from "./lib/unhonoured-fields.mjs";
-import { summarizeResultUsage, summarizeRateLimitEvent } from "./lib/cli-usage.mjs";
+import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage } from "./lib/cli-usage.mjs";
 import { selectCredential, isExpired } from "./lib/credential-source.mjs";
 import { validateTools, extractBridgeToolUses, toolUsesToOpenAI, renderToolTurn, endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX as TC_PREFIX, buildBridgeConfig } from "./lib/tool-calling.mjs";
 import { PREFIX as BRIDGE_PREFIX } from "./lib/mcp-bridge.mjs";
@@ -3380,6 +3380,45 @@ if [ -n "$TOOL_USE_PARALLEL" ]; then
     printf '%s\\n' '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null}}}'
   fi
   exec sleep 120
+fi
+if [ -n "$FAKE_MSG_USAGE" ]; then
+  # #530: where a spawn started with --include-partial-messages (the tool lane) carries its token
+  # counts. Event order and field placement as measured on claude 2.1.333 (2026-12-01):
+  # message_start has them in message.usage, message_delta repeats them in usage with the final
+  # output_tokens, and a tool turn never reaches a result event because the server ends the spawn
+  # on that message_delta. The numbers are chosen so that every count differs (the measured
+  # cache_read was 0). Modes:
+  #   tool            the measured tool turn
+  #   tool-delta-min  the same, but message_delta carries only output_tokens, so the input counts
+  #                   exist in message_start alone
+  #   text            tools declared and the model answers in text: a delta, the aggregate, then a
+  #                   result that repeats the usage (measured)
+  #   text-no-result  the same, but the result carries no usage
+  case "$FAKE_MSG_USAGE" in
+    tool*)
+      mu='{"input_tokens":2,"cache_creation_input_tokens":866,"cache_read_input_tokens":154,"output_tokens":32}'
+      du='{"input_tokens":2,"cache_creation_input_tokens":866,"cache_read_input_tokens":154,"output_tokens":37}'
+      [ "$FAKE_MSG_USAGE" = "tool-delta-min" ] && du='{"output_tokens":37}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_fake530","usage":'"$mu"'}}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_fake530","name":"mcp__ocp__lookup_build_id","input":{}}}}'
+      printf '%s\\n' '{"type":"assistant","message":{"id":"msg_fake530","stop_reason":null,"content":[{"type":"tool_use","id":"toolu_fake530","name":"mcp__ocp__lookup_build_id","input":{"project":"alpha"}}],"usage":'"$mu"'}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":'"$du"'}}'
+      exec sleep 120;;
+    text*)
+      mu='{"input_tokens":2,"cache_creation_input_tokens":871,"cache_read_input_tokens":50,"output_tokens":1}'
+      du='{"input_tokens":2,"cache_creation_input_tokens":871,"cache_read_input_tokens":50,"output_tokens":4}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_fake531","usage":'"$mu"'}}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}}'
+      printf '%s\\n' '{"type":"assistant","message":{"id":"msg_fake531","stop_reason":null,"content":[{"type":"text","text":"OK"}],"usage":'"$mu"'}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":'"$du"'}}'
+      if [ "$FAKE_MSG_USAGE" = "text-no-result" ]; then
+        printf '%s\\n' '{"type":"result"}'
+      else
+        printf '%s\\n' '{"type":"result","usage":'"$du"'}'
+      fi
+      exit 0;;
+  esac
 fi
 if [ -n "$FAKE_USAGE_EVENTS" ]; then
   # #512: the two events that carry what a spawn cost, in the shape claude 2.1.280 emits them
@@ -7742,6 +7781,280 @@ ltTest("integration (#512): claude_spawned carries systemPromptSha, toolsSha onl
       assert.ok(e5.blockCount >= 2, `a text part and an image are at least two blocks — ${JSON.stringify(e5)}`);
     } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "u512-spawn", 5000); }
   } finally { _ltRmRetry(dir); }
+});
+
+console.log("\n#530: usage on /v1/chat/completions, and stream_options.include_usage:");
+
+// Expected OpenAI `usage` objects for the three fake shapes. U530_PLAIN is U512_RESULT_USAGE
+// (FAKE_USAGE_EVENTS): 10 + 20294 + 13673 = 33977. U530_TOOL and U530_TOOLTEXT are FAKE_MSG_USAGE's
+// tool and text shapes: 2 + 866 + 154 = 1022 and 2 + 871 + 50 = 923.
+const U530_PLAIN = { prompt_tokens: 33977, completion_tokens: 39, total_tokens: 34016, prompt_tokens_details: { cached_tokens: 13673 } };
+const U530_TOOL = { prompt_tokens: 1022, completion_tokens: 37, total_tokens: 1059, prompt_tokens_details: { cached_tokens: 154 } };
+const U530_TOOLTEXT = { prompt_tokens: 923, completion_tokens: 4, total_tokens: 927, prompt_tokens_details: { cached_tokens: 50 } };
+const U530_ZERO = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+const U530_TOOLS = [{ type: "function", function: { name: "lookup_build_id", description: "d", parameters: { type: "object", properties: { project: { type: "string" } } } } }];
+const U530_INJECTED = { stream: true, stream_options: { include_usage: true } };
+
+test("#530 toOpenAIUsage: prompt_tokens is input + cache write + cache read, completion_tokens is output, cached_tokens is the cache-read part", () => {
+  assert.deepEqual(toOpenAIUsage(summarizeResultUsage(U512_RESULT_USAGE)), U530_PLAIN);
+  // Each count on its own, so a term dropped from the sum cannot hide behind the others.
+  assert.deepEqual(toOpenAIUsage({ inputTokens: 1 }), { prompt_tokens: 1, completion_tokens: 0, total_tokens: 1, prompt_tokens_details: { cached_tokens: 0 } });
+  assert.deepEqual(toOpenAIUsage({ cacheWriteTokens: 2 }), { prompt_tokens: 2, completion_tokens: 0, total_tokens: 2, prompt_tokens_details: { cached_tokens: 0 } });
+  assert.deepEqual(toOpenAIUsage({ cacheReadTokens: 4 }), { prompt_tokens: 4, completion_tokens: 0, total_tokens: 4, prompt_tokens_details: { cached_tokens: 4 } });
+  assert.deepEqual(toOpenAIUsage({ outputTokens: 8 }), { prompt_tokens: 0, completion_tokens: 8, total_tokens: 8, prompt_tokens_details: { cached_tokens: 0 } });
+});
+
+test("#530 toOpenAIUsage: null when there is no usable count, so the caller keeps its zeros", () => {
+  for (const v of [undefined, null, 3, "x", [], {}, { other: 5 }, { inputTokens: 0, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0 }]) {
+    assert.equal(toOpenAIUsage(v), null, JSON.stringify(v));
+  }
+});
+
+test("#530 toOpenAIUsage: a value that is not a count is taken as 0, never added or concatenated", () => {
+  assert.deepEqual(toOpenAIUsage({ inputTokens: "10", cacheWriteTokens: -5, cacheReadTokens: NaN, outputTokens: 7 }),
+    { prompt_tokens: 0, completion_tokens: 7, total_tokens: 7, prompt_tokens_details: { cached_tokens: 0 } });
+  assert.deepEqual(toOpenAIUsage({ inputTokens: 3, outputTokens: Infinity }),
+    { prompt_tokens: 3, completion_tokens: 0, total_tokens: 3, prompt_tokens_details: { cached_tokens: 0 } });
+});
+
+// The live path. One boot per test; `fn` gets the port and the server's output buffer and must do
+// its log waits itself, because the server is killed when it returns. `fakeSrc` replaces the stock
+// fake for the one test that needs a reply the stock fake cannot give.
+async function u530Boot(env, fn, fakeSrc = null) {
+  const dir = ltMkdir();
+  let fake = ltFake(dir);
+  if (fakeSrc) { fake = join(dir, "claude-530"); _ltWrite(fake, fakeSrc); _ltChmod(fake, 0o755); }
+  try {
+    const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, CLAUDE_TIMEOUT: "20000", ...env }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on")), `— ${ltDiag(buf)}`);
+      return await fn(port, buf);
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "u530", 5000); }
+  } finally { _ltRmRetry(dir); }
+}
+async function u530Post(port, body) {
+  const r = await ltPostStatus(port, { model: "sonnet", messages: [{ role: "user", content: "hi" }], ...body });
+  assert.equal(r.status, 200, `${r.status} ${r.text.slice(0, 200)}`);
+  return r.text;
+}
+// An SSE body as its parsed chunks, [DONE] removed. The positive premises come first (#405): a
+// body with no frames, or one that does not end in [DONE], would satisfy every "no such chunk"
+// claim made about it.
+function u530Chunks(text) {
+  const frames = text.split("\n\n").filter(Boolean);
+  assert.ok(frames.length >= 4, `expected at least role, content, finish and [DONE]; got ${frames.length}: ${text.slice(0, 300)}`);
+  assert.equal(frames[frames.length - 1], "data: [DONE]", `the stream must end with [DONE]: ${text.slice(-200)}`);
+  return frames.slice(0, -1).map((f) => { assert.ok(f.startsWith("data: "), f); return JSON.parse(f.slice(6)); });
+}
+const u530IsUsageChunk = (c) => Array.isArray(c.choices) && c.choices.length === 0;
+// Complete log lines only: the last element of the split is a line still being written.
+const u530Log = (buf, ev) => buf.out.split("\n").slice(0, -1).filter((l) => l.includes(`"event":"${ev}"`)).map((l) => JSON.parse(l));
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): a plain non-streaming turn returns the CLI's counts as usage", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_USAGE_EVENTS: "1" }, (port) => u530Post(port, {})));
+  assert.equal(body.choices[0].message.content, "OK", `premise: the turn completed — ${JSON.stringify(body)}`);
+  assert.deepEqual(body.usage, U530_PLAIN);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530 control): a result with no usage keeps the three zeros", async () => {
+  const body = JSON.parse(await u530Boot({}, (port) => u530Post(port, {})));
+  assert.equal(body.choices[0].message.content, "OK", `premise: the turn completed — ${JSON.stringify(body)}`);
+  assert.deepEqual(body.usage, U530_ZERO);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): with stream_options.include_usage exactly one extra chunk carries the usage, with choices [], last before [DONE]", async () => {
+  const chunks = u530Chunks(await u530Boot({ FAKE_USAGE_EVENTS: "1" }, (port) => u530Post(port, U530_INJECTED)));
+  const usageChunks = chunks.filter(u530IsUsageChunk);
+  assert.equal(usageChunks.length, 1, `exactly one chunk with choices [] — ${JSON.stringify(chunks)}`);
+  assert.deepEqual(usageChunks[0].usage, U530_PLAIN);
+  assert.equal(usageChunks[0].object, "chat.completion.chunk");
+  assert.equal(usageChunks[0].id, chunks[0].id, "the usage chunk belongs to the same completion");
+  // Position is its own claim: a usage chunk sent before the finish chunk has the right content.
+  assert.equal(chunks.indexOf(usageChunks[0]), chunks.length - 1, `the usage chunk must be the last frame before [DONE] — ${JSON.stringify(chunks)}`);
+  assert.equal(chunks[chunks.length - 2].choices[0]?.finish_reason, "stop", "it follows the chunk that carries finish_reason");
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): with stream_options.include_usage every other chunk carries usage: null", async () => {
+  const chunks = u530Chunks(await u530Boot({ FAKE_USAGE_EVENTS: "1" }, (port) => u530Post(port, U530_INJECTED)));
+  const others = chunks.filter((c) => !u530IsUsageChunk(c));
+  assert.ok(others.length >= 3, `premise: role, content and finish chunks — ${JSON.stringify(chunks)}`);
+  for (const c of others) {
+    assert.ok("usage" in c, `the key must be present, not omitted — ${JSON.stringify(c)}`);
+    assert.equal(c.usage, null, JSON.stringify(c));
+  }
+  assert.equal(others.map((c) => c.choices[0].delta.content || "").join(""), "OK", "the text is still delivered");
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530 control): without stream_options.include_usage no frame has a usage key and no chunk has empty choices", async () => {
+  const texts = await u530Boot({ FAKE_USAGE_EVENTS: "1" }, async (port) => [
+    await u530Post(port, { stream: true }),
+    await u530Post(port, { stream: true, stream_options: { include_usage: false } }),
+    await u530Post(port, { stream: true, stream_options: null }),
+  ]);
+  for (const text of texts) {
+    const chunks = u530Chunks(text);
+    for (const c of chunks) {
+      // The whole key set, so the stream is shown to be what it was before, not merely usage-free.
+      assert.deepEqual(Object.keys(c).sort(), ["choices", "created", "id", "model", "object"], JSON.stringify(c));
+      assert.equal(c.choices.length, 1, JSON.stringify(c));
+    }
+  }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): include_usage with no count from the CLI sends no usage chunk, and the other chunks still carry usage: null", async () => {
+  const chunks = u530Chunks(await u530Boot({}, (port) => u530Post(port, U530_INJECTED)));
+  assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no count, no usage chunk — ${JSON.stringify(chunks)}`);
+  for (const c of chunks) {
+    assert.ok("usage" in c, `the key must be present, not omitted — ${JSON.stringify(c)}`);
+    assert.equal(c.usage, null, JSON.stringify(c));
+  }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): a tool turn reports the counts of message_start and message_delta, and message_delta's output_tokens wins", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_MSG_USAGE: "tool" }, (port) => u530Post(port, { tools: U530_TOOLS })));
+  assert.equal(body.choices[0].finish_reason, "tool_calls", `premise: a tool turn — ${JSON.stringify(body)}`);
+  assert.equal(body.choices[0].message.tool_calls?.[0]?.function?.name, "lookup_build_id");
+  // completion_tokens 37 is message_delta's; message_start said 32.
+  assert.deepEqual(body.usage, U530_TOOL);
+});
+
+// The Messages API documents message_delta's usage with output_tokens alone; the CLI measured on
+// 2.1.333 repeats all four counts. Both must give the same answer.
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): a message_delta that carries only output_tokens keeps message_start's input counts", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_MSG_USAGE: "tool-delta-min" }, (port) => u530Post(port, { tools: U530_TOOLS })));
+  assert.equal(body.choices[0].finish_reason, "tool_calls", `premise: a tool turn — ${JSON.stringify(body)}`);
+  assert.deepEqual(body.usage, U530_TOOL);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): a streaming tool turn with include_usage sends the usage chunk after the finish_reason chunk", async () => {
+  const chunks = u530Chunks(await u530Boot({ FAKE_MSG_USAGE: "tool" }, (port) => u530Post(port, { ...U530_INJECTED, tools: U530_TOOLS })));
+  assert.equal(chunks.length, 4, `role, tool_calls, finish, usage — ${JSON.stringify(chunks)}`);
+  assert.equal(chunks[1].choices[0].delta.tool_calls?.[0]?.function?.name, "lookup_build_id");
+  assert.equal(chunks[2].choices[0].finish_reason, "tool_calls");
+  assert.ok(u530IsUsageChunk(chunks[3]), `the last chunk has choices [] — ${JSON.stringify(chunks[3])}`);
+  assert.deepEqual(chunks[3].usage, U530_TOOL);
+  for (const c of chunks.slice(0, 3)) assert.equal(c.usage, null, JSON.stringify(c));
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): the claude_ok line of a tool turn carries the four token counts", async () => {
+  const ok = await u530Boot({ FAKE_MSG_USAGE: "tool" }, async (port, buf) => {
+    await u530Post(port, { tools: U530_TOOLS });
+    assert.ok(await ltWait(() => u530Log(buf, "claude_ok").length === 1), `premise: one claude_ok — ${ltDiag(buf)}`);
+    return u530Log(buf, "claude_ok")[0];
+  });
+  assert.equal(ok.toolCalls, 1, `premise: the tool turn's line — ${JSON.stringify(ok)}`);
+  assert.deepEqual({ inputTokens: ok.inputTokens, outputTokens: ok.outputTokens, cacheWriteTokens: ok.cacheWriteTokens, cacheReadTokens: ok.cacheReadTokens },
+    { inputTokens: 2, outputTokens: 37, cacheWriteTokens: 866, cacheReadTokens: 154 }, JSON.stringify(ok));
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): tools declared and the model answers in text — the text arrives once, with the usage", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_MSG_USAGE: "text" }, (port) => u530Post(port, { tools: U530_TOOLS })));
+  assert.equal(body.choices[0].finish_reason, "stop", `premise: a text answer — ${JSON.stringify(body)}`);
+  assert.equal(body.choices[0].message.content, "OK", "the delta and the aggregate are one text, not two");
+  assert.deepEqual(body.usage, U530_TOOLTEXT);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): tools declared, a text answer and a result with no usage — the message's own counts are reported", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_MSG_USAGE: "text-no-result" }, (port) => u530Post(port, { tools: U530_TOOLS })));
+  assert.equal(body.choices[0].message.content, "OK", `premise: a text answer — ${JSON.stringify(body)}`);
+  assert.deepEqual(body.usage, U530_TOOLTEXT);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): tools declared, a text answer, streaming with include_usage — the replayed stream ends with the usage chunk", async () => {
+  const chunks = u530Chunks(await u530Boot({ FAKE_MSG_USAGE: "text" }, (port) => u530Post(port, { ...U530_INJECTED, tools: U530_TOOLS })));
+  const last = chunks[chunks.length - 1];
+  assert.ok(u530IsUsageChunk(last), `the last chunk has choices [] — ${JSON.stringify(chunks)}`);
+  assert.deepEqual(last.usage, U530_TOOLTEXT);
+  assert.equal(chunks.filter(u530IsUsageChunk).length, 1);
+  assert.equal(chunks.slice(0, -1).map((c) => c.choices[0].delta.content || "").join(""), "OK");
+});
+
+// Decision 3 of #530: a response-cache hit spends nothing upstream, so it reports 0. Three claims
+// in one boot, each the others' control: the miss (which runs through singleflight when the cache
+// is on) has the real counts, the buffered hit has the zeros, the streamed hit has no usage chunk.
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): with the response cache on, the miss reports the real usage; a hit reports 0 and sends no usage chunk", async () => {
+  await u530Boot({ FAKE_USAGE_EVENTS: "1", CLAUDE_CACHE_TTL: "60000" }, async (port, buf) => {
+    const hits = () => u530Log(buf, "cache_hit").length;
+    const miss = JSON.parse(await u530Post(port, {}));
+    assert.equal(hits(), 0, "premise: the first request is a miss");
+    assert.deepEqual(miss.usage, U530_PLAIN, "the miss ran a spawn and reports what it cost");
+
+    const hit = JSON.parse(await u530Post(port, {}));
+    assert.ok(await ltWait(() => hits() === 1), `premise: the second request was a cache hit — ${ltDiag(buf)}`);
+    assert.equal(hit.choices[0].message.content, "OK");
+    assert.deepEqual(hit.usage, U530_ZERO);
+
+    const chunks = u530Chunks(await u530Post(port, U530_INJECTED));
+    assert.ok(await ltWait(() => hits() === 2), `premise: the streamed request was a cache hit — ${ltDiag(buf)}`);
+    assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `a hit sends no usage chunk — ${JSON.stringify(chunks)}`);
+    for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
+  });
+});
+
+// The counts belong to the request whose spawn produced them. Two identical requests that arrive
+// together share one spawn (singleflight, cache on); the one that did not run it spent nothing of
+// its own and reports 0, the same as a cache hit. The fake waits, so the second request arrives
+// while the first one's spawn is still running.
+const U530_FAKE_SLOW = `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi
+sleep 2
+printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"OK"}]}}'
+printf '%s\\n' '{"type":"result","usage":{"input_tokens":10,"cache_creation_input_tokens":20294,"cache_read_input_tokens":13673,"output_tokens":39}}'
+exit 0
+`;
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): two identical concurrent requests share one spawn — the one that ran it reports the usage, the other reports 0", async () => {
+  await u530Boot({ CLAUDE_CACHE_TTL: "60000" }, async (port, buf) => {
+    const bodies = (await Promise.all([u530Post(port, {}), u530Post(port, {})])).map((t) => JSON.parse(t));
+    assert.ok(await ltWait(() => u530Log(buf, "claude_ok").length === 1), `premise: one claude_ok — ${ltDiag(buf)}`);
+    assert.equal(u530Log(buf, "claude_spawned").length, 1, `premise: the two requests shared one spawn — ${ltDiag(buf)}`);
+    assert.equal(u530Log(buf, "cache_hit").length, 0, "premise: neither request was a cache hit");
+    for (const b of bodies) assert.equal(b.choices[0].message.content, "OK", JSON.stringify(b));
+    const usages = bodies.map((b) => b.usage).sort((x, y) => y.total_tokens - x.total_tokens);
+    assert.deepEqual(usages, [U530_PLAIN, U530_ZERO]);
+  }, U530_FAKE_SLOW);
+});
+
+// NOT covered by #530, pinned so the README's sentence about it is a measurement: the
+// structured-output path does not carry the spawn's counts, whatever the CLI reported. This fake
+// answers with schema-valid JSON AND a result that has usage.
+const U530_FAKE_JSON = `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi
+printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"{\\"ok\\":true}"}]}}'
+printf '%s\\n' '{"type":"result","usage":{"input_tokens":10,"cache_creation_input_tokens":20294,"cache_read_input_tokens":13673,"output_tokens":39}}'
+exit 0
+`;
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530, not covered): a structured-output turn reports 0 and sends no usage chunk, whatever the CLI reported", async () => {
+  const rf = { response_format: { type: "json_object" } };
+  const [buffered, streamed] = await u530Boot({}, async (port) => [await u530Post(port, rf), await u530Post(port, { ...U530_INJECTED, ...rf })], U530_FAKE_JSON);
+  const body = JSON.parse(buffered);
+  assert.equal(body.choices[0].message.content, "{\"ok\":true}", `premise: the structured path answered — ${buffered.slice(0, 300)}`);
+  assert.deepEqual(body.usage, U530_ZERO);
+  const chunks = u530Chunks(streamed);
+  assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no usage chunk — ${JSON.stringify(chunks)}`);
+  for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
+});
+
+// NOT covered by #530 either: a TUI-mode turn is read from the pane's transcript, not from the -p
+// event stream the counts come from. The stub tmux drives one complete turn per request (see
+// ltTuiTmux), so both answers below are real TUI turns, which the two premises establish.
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530, not covered): a TUI-mode turn reports 0 and sends no usage chunk", async () => {
+  const dir = ltMkdir(); const home = ltMkdir(); const fake = ltFake(dir);
+  const tmux = ltTuiTmux(dir);
+  try {
+    const { child, buf, port } = await ltBootFresh({ ...tmux.env, CLAUDE_BIN: fake, HOME: home }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on")), `— ${ltDiag(buf)}`);
+      const body = JSON.parse(await u530Post(port, { messages: [{ role: "user", content: "ping" }] }));
+      assert.equal(body.choices[0].message.content, "PONG", `premise: the stub's transcript text, so the TUI lane answered — ${JSON.stringify(body)} ${ltDiag(buf)}`);
+      assert.ok(tmux.calls().some((c) => c.startsWith("new-session ")), `premise: the stub tmux booted the pane — ${JSON.stringify(tmux.calls())}`);
+      assert.deepEqual(body.usage, U530_ZERO);
+
+      const chunks = u530Chunks(await u530Post(port, { ...U530_INJECTED, messages: [{ role: "user", content: "ping again" }] }));
+      assert.equal(chunks.map((c) => c.choices[0]?.delta?.content || "").join(""), "PONG", `premise: the streamed TUI turn answered — ${JSON.stringify(chunks)}`);
+      assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no usage chunk — ${JSON.stringify(chunks)}`);
+      for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "u530-tui", 5000); }
+  } finally { _ltRmRetry(dir); _ltRmRetry(home); }
 });
 
 console.log("\n#512 PR 2: one content block per message, append-only:");
