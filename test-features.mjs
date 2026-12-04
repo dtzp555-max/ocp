@@ -3243,6 +3243,7 @@ import { createServer as _ltNetServer, connect as _ltNetConnect } from "node:net
 import { createServer as _ltHttpServer, request as _ltHttpRequest } from "node:http";
 import { writeFileSync as _ltWrite, chmodSync as _ltChmod, readFileSync as _ltRead, existsSync as _ltExists, rmSync as _ltRm, mkdtempSync as _ltMkdtemp, renameSync as _ltRename, mkdirSync as _ltMkdirSync, realpathSync as _ltRealpath, readdirSync as _ltReaddir, statSync as _ltStat } from "node:fs";
 import { tmpdir as _ltTmp } from "node:os";
+import { networkInterfaces as _rkInterfaces } from "node:os";
 import { sep as _ltSep } from "node:path";
 import { fileURLToPath as _ltF2P } from "node:url";
 
@@ -5794,6 +5795,164 @@ ltTest("integration: AUTH_MODE=multi spawns `--tools \"\"` so the built-in schem
     } finally {
       child.kill("SIGKILL");
       await ltDrain(() => buf.closed, "multi-tools", 5000);
+    }
+  } finally { _ltRmRetry(dir); }
+});
+
+// ADR 0028 — OCP_REQUIRE_KEY. multi mode's keyless arm (`else { authKeyName = "anonymous"; authIsAnonymous = true; }`) is
+// reached only by a NON-loopback caller (while OCP_TRUST_LOOPBACK=1): loopback takes `isTrustedLocal`
+// first and stays admitted. So the first two tests send from a non-internal IPv4, or they would pass on
+// a build where the flag does nothing -- the loopback 200 below is the control that pins exactly that.
+// A runner without a non-internal IPv4 cannot reach the arm without disabling loopback trust, so those two
+// tests skip cleanly via testSkipped(); the third test pins the ADR 0025 + ADR 0028 composition
+// (OCP_TRUST_LOOPBACK=0 + OCP_REQUIRE_KEY=1) directly on 127.0.0.1.
+function _rkLanAddress() {
+  for (const list of Object.values(_rkInterfaces())) {
+    for (const a of list || []) if (a.family === "IPv4" && !a.internal) return a.address;
+  }
+  return null;
+}
+async function _rkPost(host, port, headers = {}) {
+  try {
+    const r = await fetch(`http://${host}:${port}/v1/chat/completions`, {
+      method: "POST", headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({ model: "sonnet", messages: [{ role: "user", content: "hi" }] }),
+    });
+    return { status: r.status, text: await r.text() };
+  } catch (e) { return { status: 0, text: String(e) }; }
+}
+
+const _rkLan = _rkLanAddress();
+const _rkNoLanReason = "no non-internal IPv4 to reach the keyless arm from";
+const _rkRequireKeyTestName = "integration: OCP_REQUIRE_KEY=1 refuses a keyless non-loopback request in multi mode; keyed and loopback still pass";
+const _rkDefaultTestName = "integration: without OCP_REQUIRE_KEY, multi mode still admits a keyless non-loopback request as anonymous (default unchanged)";
+
+if (ON_WIN32) {
+  testSkipped(_rkRequireKeyTestName, WIN32_SH_CLAUDE);
+  testSkipped(_rkDefaultTestName, WIN32_SH_CLAUDE);
+} else if (!_rkLan) {
+  testSkipped(_rkRequireKeyTestName, _rkNoLanReason);
+  testSkipped(_rkDefaultTestName, _rkNoLanReason);
+} else {
+  ltTest(_rkRequireKeyTestName, async () => {
+    const dir = ltMkdir(); const fake = ltFake(dir);
+    try {
+      const { child, buf, port } = await ltBootFresh({ CLAUDE_AUTH_MODE: "multi", CLAUDE_BIND: "0.0.0.0", OCP_REQUIRE_KEY: "1", CLAUDE_BIN: fake }, dir);
+      try {
+        assert.ok(await ltWait(() => buf.out.includes("Keyless requests: ") || buf.closed || buf.spawnErr), `server never logged keyless-requests banner — ${ltDiag(buf)}`);
+        const banner = buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
+        assert.equal(banner, "Keyless requests: refused (OCP_REQUIRE_KEY=1)", `boot banner: ${banner} — ${ltDiag(buf)}`);
+
+        const keyless = await _rkPost(_rkLan, port);
+        assert.equal(keyless.status, 401, `keyless request from ${_rkLan} was not refused: ${keyless.status} ${keyless.text.slice(0, 200)}`);
+        assert.ok(keyless.text.includes("OCP_REQUIRE_KEY"), `401 body does not name the setting: ${keyless.text.slice(0, 200)}`);
+
+        // Controls: loopback is unchanged (always admitted while OCP_TRUST_LOOPBACK=1), and a real key from the same LAN
+        // address still passes -- so the 401 above is the keyless arm, not "refuse everything".
+        const loop = await _rkPost("127.0.0.1", port);
+        assert.equal(loop.status, 200, `loopback must stay admitted: ${loop.status} ${loop.text.slice(0, 200)}`);
+        const made = await fetch(`http://127.0.0.1:${port}/api/keys`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "rk-test" }) });
+        const { key } = await made.json();
+        assert.ok(key, `no key created (status ${made.status})`);
+        const keyed = await _rkPost(_rkLan, port, { Authorization: `Bearer ${key}` });
+        assert.equal(keyed.status, 200, `a valid key from ${_rkLan} was refused: ${keyed.status} ${keyed.text.slice(0, 200)}`);
+      } finally {
+        child.kill("SIGKILL");
+        await ltDrain(() => buf.closed, "require-key", 5000);
+      }
+    } finally { _ltRmRetry(dir); }
+  });
+
+  ltTest(_rkDefaultTestName, async () => {
+    const dir = ltMkdir(); const fake = ltFake(dir);
+    try {
+      const { child, buf, port } = await ltBootFresh({ CLAUDE_AUTH_MODE: "multi", CLAUDE_BIND: "0.0.0.0", OCP_REQUIRE_KEY: "", CLAUDE_BIN: fake }, dir);
+      try {
+        assert.ok(await ltWait(() => buf.out.includes("Keyless requests: ") || buf.closed || buf.spawnErr), `server never logged keyless-requests banner — ${ltDiag(buf)}`);
+        const banner = buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
+        assert.equal(banner, "Keyless requests: admitted as anonymous (OCP_REQUIRE_KEY=1 refuses them)", `boot banner: ${banner} — ${ltDiag(buf)}`);
+        const keyless = await _rkPost(_rkLan, port);
+        assert.equal(keyless.status, 200, `the default must keep admitting keyless callers: ${keyless.status} ${keyless.text.slice(0, 200)}`);
+      } finally {
+        child.kill("SIGKILL");
+        await ltDrain(() => buf.closed, "require-key-default", 5000);
+      }
+    } finally { _ltRmRetry(dir); }
+  });
+}
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#547, ADR 0028 + ADR 0025): OCP_TRUST_LOOPBACK=0 + OCP_REQUIRE_KEY=1 refuses keyless loopback requests in multi mode while keyed callers pass", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  try {
+    const boot1 = await ltBootFresh(
+      { CLAUDE_AUTH_MODE: "multi", OCP_TRUST_LOOPBACK: "0", OCP_REQUIRE_KEY: "1", OCP_ADMIN_KEY: "test-admin-548", CLAUDE_BIN: fake }, dir);
+    try {
+      assert.ok(await ltWait(() => (boot1.buf.out.includes("Loopback trust: disabled") && boot1.buf.out.includes("Keyless requests: ")) || boot1.buf.closed || boot1.buf.spawnErr),
+        `server never logged loopback/keyless banners — ${ltDiag(boot1.buf)}`);
+      const banner = boot1.buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
+      assert.equal(banner, "Keyless requests: refused (OCP_REQUIRE_KEY=1)", `boot banner: ${banner} — ${ltDiag(boot1.buf)}`);
+
+      const keylessChat = await _rkPost("127.0.0.1", boot1.port);
+      assert.equal(keylessChat.status, 401, `keyless loopback POST /v1/chat/completions must be refused 401: ${keylessChat.status} ${keylessChat.text.slice(0, 200)}`);
+      assert.ok(keylessChat.text.includes("OCP_REQUIRE_KEY"), `401 body must name OCP_REQUIRE_KEY: ${keylessChat.text.slice(0, 200)}`);
+
+      const keylessModels = await fetch(`http://127.0.0.1:${boot1.port}/v1/models`);
+      assert.equal(keylessModels.status, 401, `keyless loopback GET /v1/models must be refused 401; got ${keylessModels.status}`);
+      const keylessUsage = await fetch(`http://127.0.0.1:${boot1.port}/usage`);
+      assert.equal(keylessUsage.status, 401, `keyless loopback GET /usage must be refused 401; got ${keylessUsage.status}`);
+
+      const made = await fetch(`http://127.0.0.1:${boot1.port}/api/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer test-admin-548" },
+        body: JSON.stringify({ name: "rk-loop-548" }),
+      });
+      assert.equal(made.status, 201, `admin key must mint key on loopback; got ${made.status}`);
+      const { key } = await made.json();
+      assert.ok(key, "expected minted key");
+      const keyed = await _rkPost("127.0.0.1", boot1.port, { Authorization: `Bearer ${key}` });
+      assert.equal(keyed.status, 200, `keyed loopback caller must pass: ${keyed.status} ${keyed.text.slice(0, 200)}`);
+    } finally {
+      boot1.child.kill("SIGKILL");
+      await ltDrain(() => boot1.buf.closed, "require-key-loopback", 5000);
+    }
+
+    const boot2 = await ltBootFresh(
+      { CLAUDE_AUTH_MODE: "multi", OCP_TRUST_LOOPBACK: "0", OCP_REQUIRE_KEY: "", OCP_ADMIN_KEY: "test-admin-548", CLAUDE_BIN: fake }, dir);
+    try {
+      assert.ok(await ltWait(() => (boot2.buf.out.includes("Loopback trust: disabled") && boot2.buf.out.includes("Keyless requests: ")) || boot2.buf.closed || boot2.buf.spawnErr),
+        `server never logged control banners — ${ltDiag(boot2.buf)}`);
+      const banner = boot2.buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
+      assert.equal(banner, "Keyless requests: admitted as anonymous (OCP_REQUIRE_KEY=1 refuses them)", `control banner: ${banner} — ${ltDiag(boot2.buf)}`);
+      const keylessChat = await _rkPost("127.0.0.1", boot2.port);
+      assert.equal(keylessChat.status, 200, `without OCP_REQUIRE_KEY=1, loopback under OCP_TRUST_LOOPBACK=0 stays admitted as anonymous: ${keylessChat.status} ${keylessChat.text.slice(0, 200)}`);
+    } finally {
+      boot2.child.kill("SIGKILL");
+      await ltDrain(() => boot2.buf.closed, "require-key-loopback-control", 5000);
+    }
+  } finally { _ltRmRetry(dir); }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#547, ADR 0028): OCP_REQUIRE_KEY=1 warns at boot with PROXY_ADVERTISE_ANON_KEY=1 or non-multi AUTH_MODE", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  try {
+    const boot1 = await ltBootFresh(
+      { CLAUDE_AUTH_MODE: "multi", OCP_REQUIRE_KEY: "1", PROXY_ANONYMOUS_KEY: "test-anon-548", PROXY_ADVERTISE_ANON_KEY: "1", CLAUDE_BIN: fake }, dir);
+    try {
+      assert.ok(await ltWait(() => boot1.buf.err.includes("OCP_REQUIRE_KEY=1 with PROXY_ANONYMOUS_KEY and PROXY_ADVERTISE_ANON_KEY=1") && boot1.buf.out.includes("Keyless requests: "), 5000),
+        `missing boot warning for OCP_REQUIRE_KEY=1 + PROXY_ADVERTISE_ANON_KEY=1 — ${ltDiag(boot1.buf)}`);
+    } finally {
+      boot1.child.kill("SIGKILL");
+      await ltDrain(() => boot1.buf.closed, "require-key-warn-adv", 5000);
+    }
+
+    const boot2 = await ltBootFresh(
+      { CLAUDE_AUTH_MODE: "none", OCP_REQUIRE_KEY: "1", CLAUDE_BIN: fake }, dir);
+    try {
+      assert.ok(await ltWait(() => boot2.buf.err.includes("OCP_REQUIRE_KEY=1 is set but AUTH_MODE is not 'multi'") && boot2.buf.out.includes("listening on"), 5000),
+        `missing boot warning for OCP_REQUIRE_KEY=1 + AUTH_MODE=none — ${ltDiag(boot2.buf)}`);
+    } finally {
+      boot2.child.kill("SIGKILL");
+      await ltDrain(() => boot2.buf.closed, "require-key-warn-mode", 5000);
     }
   } finally { _ltRmRetry(dir); }
 });

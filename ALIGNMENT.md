@@ -137,12 +137,12 @@ ADR 0006 retroactively authorizes the B.2 endpoints listed in the inventory tabl
 
 > The citation above is anchored on a **grep-able marker**, not on a bare line number, because the bare line number is what rotted: this note cited `server.mjs` line 845–849 from before v3.16.4 until #292, and by then those lines were the `OCP_LOCAL_TOOLS` boot gate — a reviewer following the citation as instructed landed on unrelated code. The block had moved to 2374–2379, and even #292's own corrected range (2349–2354) was stale again by the time the fix was written. `// ALIGNMENT:` appears exactly once in `server.mjs` and marks this block deliberately, so it survives the drift a line number cannot. Line numbers in this document are always secondary to a named anchor, and are pinned to a stated version so that staleness is visible rather than silent.
 
-**Cross-cutting authorizations (ADR 0019, ADR 0020, ADR 0023, ADR 0025, ADR 0027).** The table above maps each
-endpoint to the ADR that authorized *its existence*. Five authorizations are not solely single-endpoint-scoped.
+**Cross-cutting authorizations (ADR 0019, ADR 0020, ADR 0023, ADR 0025, ADR 0027, ADR 0028).** The table above maps each
+endpoint to the ADR that authorized *its existence*. Six authorizations are not solely single-endpoint-scoped.
 The first three govern the same gate at the top of `handleRequest`, which
-runs before `OPTIONS`, before auth and before routing; ADR 0025 and ADR 0027 govern the auth, admin, and
+runs before `OPTIONS`, before auth and before routing; ADR 0025, ADR 0027 and ADR 0028 govern the auth, admin, and
 key-identity checks that follow `OPTIONS`. Each changes **semantics** for endpoints
-in this table — a request that previously executed now receives `403` (or, under ADR 0025/0027,
+in this table — a request that previously executed now receives `403` (or, under ADR 0025/0027/0028,
 `401`/`403`/`409`), or one that previously received `403` now executes — which is why each is ADR 0006
 route **(b)** and not the grandfather clause, and none adds a field or an endpoint, so none is filed
 under ADR 0012.
@@ -185,6 +185,12 @@ under ADR 0012.
   `POST /api/keys` (amending ADR 0017), and makes `DELETE /api/keys/:id`, `PATCH /api/keys/:id/quota`,
   and `GET /api/keys/:id/quota` refuse ambiguous identifiers with `409 Conflict` while restricting
   quota updates to active (`revoked = 0`) rows. Class B.2, ADR 0006 route (b).
+- [ADR 0028](docs/adr/0028-require-key.md) governs the keyless arm of `AUTH_MODE=multi` in the
+  shared auth step after `OPTIONS`. Off unless the operator sets `OCP_REQUIRE_KEY=1`: in `multi`
+  mode a **non-loopback request with no `Bearer` token** (and a loopback request too when paired
+  with `OCP_TRUST_LOOPBACK=0` per ADR 0025), which the keyless arm otherwise admits as `anonymous`,
+  now receives `401`. Valid, admin and `PROXY_ANONYMOUS_KEY` tokens and default trusted loopback
+  callers are unchanged. It runs in the **refusing** direction, like ADR 0019's.
 
 > Recorded here rather than only in the ADR because **this paragraph is what a reviewer reads when
 > CLAUDE.md tells them to "independently confirm the declared class against the `ALIGNMENT.md`

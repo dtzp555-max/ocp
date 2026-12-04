@@ -33,6 +33,7 @@
  *   CLAUDE_BREAKER_HALF_OPEN_MAX — max concurrent probes in half-open state (default: 2)
  *   PROXY_API_KEY                — Bearer token for API auth (optional)
  *   OCP_TRUST_LOOPBACK           — "0": disable implicit loopback auth/admin trust (for same-host reverse proxies, ADR 0025)
+ *   OCP_REQUIRE_KEY              — "1": in multi mode, refuse a request entering the multi auth branch with no Bearer token (non-loopback by default, and loopback when OCP_TRUST_LOOPBACK=0, ADR 0028)
  *   CLAUDE_HEARTBEAT_INTERVAL    — SSE heartbeat interval in ms on streaming path (default: 0 = disabled)
  */
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -588,6 +589,12 @@ const PROXY_ANONYMOUS_KEY = process.env.PROXY_ANONYMOUS_KEY || "";
 // 127.0.0.1 / ::1 — otherwise every forwarded remote caller inherits loopback trust.
 const TRUST_LOOPBACK = process.env.OCP_TRUST_LOOPBACK !== "0";
 let _warnedLoopbackForwarded = false;
+// ADR 0028 (#547). When "1", AUTH_MODE=multi refuses a request entering the multi branch with
+// no Bearer token (401) instead of admitting it as "anonymous". Default OFF: the keyless arm
+// below has admitted such callers since multi mode shipped, and LAN setups rely on it. Trusted
+// loopback (isTrustedLocal) stays admitted unless OCP_TRUST_LOOPBACK=0 (ADR 0025), and
+// PROXY_ANONYMOUS_KEY keeps working: it is a token, so it is validated, not keyless.
+const REQUIRE_KEY = process.env.OCP_REQUIRE_KEY === "1";
 // When set to "1", advertise PROXY_ANONYMOUS_KEY in the public /health body so
 // remote `ocp-connect` devices can zero-config auto-discover it (issue #12 §14 Path A).
 // Default OFF: /health is unauthenticated, so advertising hands the shared key to any
@@ -1077,6 +1084,14 @@ if (_openLanOverrideActive) {
 
 if (PROXY_ANONYMOUS_KEY && AUTH_MODE !== "multi") {
   console.warn("WARNING: PROXY_ANONYMOUS_KEY is set but AUTH_MODE is not 'multi' — anonymous key will be ignored");
+}
+
+if (REQUIRE_KEY && AUTH_MODE === "multi" && PROXY_ANONYMOUS_KEY && ADVERTISE_ANON_KEY) {
+  console.warn("WARNING: OCP_REQUIRE_KEY=1 with PROXY_ANONYMOUS_KEY and PROXY_ADVERTISE_ANON_KEY=1 — /health hands the anonymous key to anyone, so keyless callers are refused but anyone can still get in (ADR 0028)");
+}
+
+if (REQUIRE_KEY && AUTH_MODE !== "multi") {
+  console.warn("WARNING: OCP_REQUIRE_KEY=1 is set but AUTH_MODE is not 'multi' — it only governs multi mode's keyless arm and is ignored");
 }
 
 if (AUTH_MODE === "shared" && !PROXY_API_KEY) {
@@ -5418,6 +5433,8 @@ async function handleRequest(req, res) {
           authKeyName = keyInfo.name;
           authKeyId = keyInfo.id;
         }
+      } else if (REQUIRE_KEY) {
+        return jsonResponse(res, 401, { error: { message: "Unauthorized: an API key is required (OCP_REQUIRE_KEY=1)", type: "auth_error" } });
       } else {
         authKeyName = "anonymous";
         authIsAnonymous = true;
@@ -6156,6 +6173,8 @@ server.listen(PORT, BIND_ADDRESS, () => {
   console.log(`Bind: ${BIND_ADDRESS}${BIND_ADDRESS === "0.0.0.0" ? " ⚠ LAN-accessible" : ""}`);
   if (_openLanOverrideActive) console.log(`Open LAN override: OCP_ALLOW_OPEN_LAN=1 (non-loopback open auth with host-side tools explicitly allowed)`);
   if (!TRUST_LOOPBACK) console.log(`Loopback trust: disabled (OCP_TRUST_LOOPBACK=0 — loopback callers must authenticate)`);
+  // ADR 0028: say which way multi mode's keyless arm goes, since the default admits it.
+  if (AUTH_MODE === "multi") console.log(`Keyless requests: ${REQUIRE_KEY ? "refused (OCP_REQUIRE_KEY=1)" : "admitted as anonymous (OCP_REQUIRE_KEY=1 refuses them)"}`);
   // Which of the three system-prompt wrappers this boot selected. Operator-facing because the
   // choice is invisible otherwise (the prompt travels in a 0600 temp file, #453) and because the
   // defect it replaces was exactly a mismatch between what the operator believed the model was

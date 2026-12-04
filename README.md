@@ -339,6 +339,7 @@ So the blind spot is real but narrow: it needs `stream: true`, no tools — or `
 | `CLAUDE_AUTH_MODE` | `none` | Auth mode: `none`, `shared`, or `multi` |
 | `OCP_TRUST_LOOPBACK` | `1` | Implicitly trust loopback peers (`127.0.0.1`, `::1`): bypasses `shared`/`multi` auth, grants admin, and includes `anonymousKey` on `/health`. **Set `OCP_TRUST_LOOPBACK=0` whenever a same-host reverse proxy (nginx/Caddy) fronts OCP** — otherwise every proxied remote request arrives from `127.0.0.1` and bypasses all auth and admin gates (#542). See [ADR 0025](docs/adr/0025-trust-loopback.md). |
 | `OCP_ADMIN_KEY` | *(unset)* | Admin key for key management (multi mode) |
+| `OCP_REQUIRE_KEY` | *(unset)* | `1`: in `multi` mode, refuse a **request with no key** (401) instead of admitting it as anonymous. Intended for OCP behind a reverse proxy on a public name. **Same-host reverse proxies (nginx/Caddy on `127.0.0.1`) still hit `isTrustedLocal` and bypass this check unless you also set `OCP_TRUST_LOOPBACK=0` ([ADR 0025](docs/adr/0025-trust-loopback.md)) and `OCP_ADMIN_KEY`.** Keyed callers are unchanged. [ADR 0028](docs/adr/0028-require-key.md) |
 | `CLAUDE_BIN` | *(auto-detect)* | Path to claude binary |
 | `CLAUDE_TIMEOUT` | `600000` | Request timeout (ms, default: 10 min) |
 | `OCP_TOOL_CALLING` | `1` | OpenAI tool calling over the MCP bridge (ADR 0022). `0` restores the pre-0022 behaviour: declared `tools` are dropped, answered as text, and counted in `/health`'s `stats.toolRequestsDropped` with the reason logged. |
