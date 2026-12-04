@@ -78,7 +78,7 @@ Run `ocp lan` to see your IP and ready-to-share instructions.
 **Verify:**
 ```bash
 curl http://127.0.0.1:3456/v1/models
-# Returns: claude-opus-5, claude-opus-4-8, claude-opus-4-7, claude-opus-4-6, claude-sonnet-5-5, claude-sonnet-5, claude-sonnet-4-6, claude-haiku-4-5-20251001
+# Returns: claude-fable-5-2, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5
 ```
 
 ### Headless install notes
@@ -114,7 +114,7 @@ Please follow https://github.com/dtzp555-max/ocp/blob/main/README.md
    installed and logged in (`claude auth status`). Install missing pieces
    using my system's package manager.
 2. git clone the repo, cd in, and run `node setup.mjs`.
-3. Verify with `curl http://127.0.0.1:3456/v1/models` (should list 7 models).
+3. Verify with `curl http://127.0.0.1:3456/v1/models` (should list 4 models).
 4. Add `export OPENAI_BASE_URL=http://127.0.0.1:3456/v1` to my shell rc.
 5. Tell me to reload my shell and try a tool like Cline / Continue / Cursor.
 
@@ -141,7 +141,7 @@ Please follow https://github.com/dtzp555-max/ocp/blob/main/docs/lan-mode.md
 5. Add OCP_ADMIN_KEY to my shell rc (~/.zshrc or ~/.bashrc).
 6. Run `ocp lan` to show me the LAN IP and connect command.
 7. Optionally create example keys: `ocp keys add laptop`, `ocp keys add tablet`.
-8. Verify: `curl http://127.0.0.1:3456/v1/models` returns 7 models.
+8. Verify: `curl http://127.0.0.1:3456/v1/models` returns 4 models.
 
 Tell me each step before running it. On error, diagnose before retrying.
 ```
@@ -163,7 +163,7 @@ Please follow https://github.com/dtzp555-max/ocp/blob/main/docs/lan-mode.md
      chmod +x ocp-connect
 2. Run `./ocp-connect <SERVER_IP>` (add `--key <KEY>` if you have one).
 3. Follow any IDE-specific manual hints it prints.
-4. Verify: `curl http://<SERVER_IP>:3456/v1/models` returns 7 models.
+4. Verify: `curl http://<SERVER_IP>:3456/v1/models` returns 4 models.
 5. Tell me to reload my shell + restart any IDE that was already running.
 
 Don't auto-retry on error. Tell me the failure mode first.
@@ -216,7 +216,7 @@ OCP Connect v1.3.0
     (set by admin via PROXY_ANONYMOUS_KEY; see issue #12 §14 Path A)
 
   Testing API access...
-  ✓ API accessible (7 models available)
+  ✓ API accessible (4 models available)
 
   Shell config:
     ✓ .bashrc
@@ -246,14 +246,10 @@ OCP Connect v1.3.0
   ✓ OpenClaw configured
     Provider: ocp
     Models:
-      • ocp/claude-opus-5
-      • ocp/claude-opus-4-8
-      • ocp/claude-opus-4-7
-      • ocp/claude-opus-4-6
+      • ocp/claude-fable-5-2
+      • ocp/claude-opus-5-5
       • ocp/claude-sonnet-5-5
-      • ocp/claude-sonnet-5
-      • ocp/claude-sonnet-4-6
-      • ocp/claude-haiku-4-5-20251001
+      • ocp/claude-haiku-5-5
     Priority: PRIMARY (default model)
 
     Restart OpenClaw to apply: openclaw gateway restart
@@ -325,6 +321,10 @@ ocp keys revoke son-ipad   # Revoke a key
 
 **Real per-user isolation (sandboxed, multi-tenant-safe) is still not implemented.** ADR 0007 lists three requirements: tool lockdown, a per-key ephemeral `HOME`, and an OS sandbox. **The first one now holds** for the `-p` path (`--tools ""`); the other two do not. One of three is not a boundary — the conclusion below is unchanged by it. Treat a multi-user OCP as a *trusted-group convenience*, not a security boundary. (This is also why `CLAUDE_TUI_MODE` is single-user-only — see [Subscription-pool (TUI) mode](tui-mode.md#subscription-pool-tui-mode).)
 
+**Open-LAN boot gate ([ADR 0026](adr/0026-open-lan-boot-gate.md), #544).** Because the default `-p` path passes `--allowedTools Bash,Read,Write,Edit,...` whenever `CLAUDE_AUTH_MODE !== "multi"` (and grants `isAdmin = true` outside `multi` mode), OCP **refuses to boot** on a non-loopback `CLAUDE_BIND` (`0.0.0.0`, `::`, LAN/Tailscale IP) when effective auth is open (`none`, `shared` with `PROXY_API_KEY` unset, or an unrecognised mode). Use `--auth-mode multi` (the default when running `node setup.mjs --bind 0.0.0.0` without `--auth-mode`) or `CLAUDE_AUTH_MODE=shared` with `PROXY_API_KEY`. If you intentionally run open LAN behind a separate network boundary (firewall/VPN), opt in explicitly with `OCP_ALLOW_OPEN_LAN=1`.
+
+**Same-host reverse proxy warning (nginx / Caddy).** By default (`OCP_TRUST_LOOPBACK=1`), OCP treats requests from `127.0.0.1` / `::1` as trusted local admin and skips `shared`/`multi` auth. A reverse proxy running on the **same host** connects from `127.0.0.1`, which silently disables auth and grants every proxied remote client admin access (#542). Always set `OCP_TRUST_LOOPBACK=0` when fronting OCP with a same-host reverse proxy (and set `OCP_ADMIN_KEY` in `multi` mode so admin endpoints stay reachable; `ocp` CLI reads `OCP_ADMIN_KEY` / `~/.ocp/admin-key`). In `multi` mode, also set `OCP_REQUIRE_KEY=1` ([ADR 0028](adr/0028-require-key.md)) if you want requests with no `Bearer` token refused `401` instead of admitted as `anonymous`. See [ADR 0025](adr/0025-trust-loopback.md).
+
 ## Anonymous Access (optional)
 
 In `multi` mode, the admin can designate a single well-known "anonymous" key that bypasses `validateKey()` and grants public read/write access. This is useful for letting LAN users (or clients like OpenClaw multi-agent setups) connect without individual per-user keys.
@@ -342,7 +342,7 @@ If OCP is already installed without it, re-export the env var and re-run `node s
 
 **Client side**: the anonymous key value is exposed via `GET /health` as the field `anonymousKey` (null when not set) **only to localhost callers** or when the admin has also set `PROXY_ADVERTISE_ANON_KEY=1` (default off — see issue #109). With that opt-in, clients like `ocp-connect` can auto-discover and use it, so the end user doesn't need to get a personal key from the admin.
 
-**Keyless requests.** Independently of the anonymous key, `multi` mode admits a request that sends **no key at all** as `anonymous` (keys are optional there, so family members can start without setup). On an instance reachable from outside your LAN — behind a reverse proxy on a public name, say — set `OCP_REQUIRE_KEY=1` so such a request receives `401` ([ADR 0025](adr/0025-require-key.md)). Loopback callers are always admitted. Don't combine it with `PROXY_ADVERTISE_ANON_KEY=1`: `/health` would hand the anonymous key to anyone, and OCP warns at boot when you do.
+**Keyless requests.** Independently of the anonymous key, `multi` mode admits a request that sends **no key at all** as `anonymous` (keys are optional there, so family members can start without setup). On an instance reachable from outside your LAN — behind a reverse proxy on a public name, say — set `OCP_REQUIRE_KEY=1` so such a request receives `401` ([ADR 0028](adr/0028-require-key.md)). Loopback callers stay admitted under default `OCP_TRUST_LOOPBACK=1`, so a **same-host** reverse proxy (nginx/Caddy connecting from `127.0.0.1`) bypasses `OCP_REQUIRE_KEY=1` completely unless you pair it with `OCP_TRUST_LOOPBACK=0` ([ADR 0025](adr/0025-trust-loopback.md)) and `OCP_ADMIN_KEY`. Don't combine `OCP_REQUIRE_KEY=1` with `PROXY_ADVERTISE_ANON_KEY=1`: `/health` would hand the anonymous key to anyone, and OCP warns at boot when you do.
 
 **Security note**: setting this env var is an **opt-in** to public access — anyone who can reach your OCP endpoint can use it, up to any rate limits you configure. Don't enable this on internet-exposed OCP instances without additional protection.
 

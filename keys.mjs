@@ -79,6 +79,7 @@ function initSchema() {
     CREATE TABLE IF NOT EXISTS api_keys (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       key TEXT UNIQUE NOT NULL,
+      key_preview TEXT DEFAULT NULL,
       name TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       revoked INTEGER NOT NULL DEFAULT 0
@@ -113,31 +114,163 @@ function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_cache_created ON response_cache(created_at);
   `);
 
-  // Idempotent migrations: add quota columns if they don't exist yet.
+  // Idempotent migrations: add quota and key_preview columns if they don't exist yet.
   for (const col of [
     "ALTER TABLE api_keys ADD COLUMN quota_daily INTEGER DEFAULT NULL",
     "ALTER TABLE api_keys ADD COLUMN quota_weekly INTEGER DEFAULT NULL",
     "ALTER TABLE api_keys ADD COLUMN quota_monthly INTEGER DEFAULT NULL",
+    "ALTER TABLE api_keys ADD COLUMN key_preview TEXT DEFAULT NULL",
   ]) {
     try { db.exec(col); } catch (e) {
       // SQLite throws "duplicate column name" if already present — safe to ignore.
       if (!e.message?.includes("duplicate column")) throw e;
     }
   }
+
+  migratePlaintextKeys();
+}
+
+export const KEY_HASH_PREFIX = "sha256:";
+
+export function isHashedApiKey(v) {
+  return /^sha256:[0-9a-f]{64}$/.test(String(v ?? ""));
+}
+
+export function hashApiKey(rawKey) {
+  return KEY_HASH_PREFIX + createHash("sha256").update(String(rawKey)).digest("hex");
+}
+
+export function formatKeyPreview(rawKey) {
+  const s = String(rawKey);
+  return s.slice(0, 8) + "..." + s.slice(-4);
+}
+
+// Idempotently migrate legacy plaintext api_keys rows to SHA-256 digests and scrub plaintext
+// bytes from -wal and freed SQLite pages on disk.
+function migratePlaintextKeys() {
+  const rows = db.prepare("SELECT id, key, key_preview FROM api_keys").all();
+  const legacyRows = rows.filter((row) => !isHashedApiKey(row.key));
+  if (legacyRows.length === 0) return;
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const update = db.prepare("UPDATE api_keys SET key = ?, key_preview = ? WHERE id = ?");
+    for (const row of legacyRows) {
+      const preview = row.key_preview ?? formatKeyPreview(row.key);
+      const hashed = hashApiKey(row.key);
+      update.run(hashed, preview, row.id);
+    }
+    db.exec("COMMIT");
+  } catch (err) {
+    try { db.exec("ROLLBACK"); } catch { /* ignore */ }
+    throw err;
+  }
+
+  // Checkpoint before VACUUM shrinks any pre-existing WAL; checkpoint after VACUUM flushes the
+  // rebuilt clean database image out of WAL into ocp.db and truncates -wal to zero bytes.
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  db.exec("VACUUM");
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  try { chmodSync(dbPath, 0o600); } catch { /* ignore — same-user access still works */ }
 }
 
 // ── Key CRUD ──
 
+// ADR 0027 (#543): synthetic caller names used in server.mjs auth and usage accounting.
+// Reserved at POST /api/keys (case-insensitive after trim) so newly minted DB keys cannot
+// collide with synthetic identities in usage logs or auth checks.
+export const RESERVED_KEY_NAMES = Object.freeze(["admin", "anonymous", "local", "remote", "shared"]);
+
+export function isReservedKeyName(name) {
+  return RESERVED_KEY_NAMES.includes(String(name ?? "").trim().toLowerCase());
+}
+
+// Thrown by resolveKeyTarget / revokeKey / updateKeyQuota / findKey when an identifier matches
+// more than one candidate row (duplicate names, or a canonical numeric id that also matches a
+// different row's name). HTTP handlers map `err.code === "AMBIGUOUS_KEY"` to 409 Conflict with
+// zero rows modified.
+export class AmbiguousKeyError extends Error {
+  constructor(idOrName, matches) {
+    const desc = matches.map((m) => `id=${m.id} (${m.name}${m.revoked ? ", revoked" : ""})`).join(", ");
+    super(`Ambiguous key identifier "${idOrName}": matches ${matches.length} keys (${desc}). Specify the unique numeric id.`);
+    this.name = "AmbiguousKeyError";
+    this.code = "AMBIGUOUS_KEY";
+    this.matches = matches;
+  }
+}
+
+// Canonical positive integer id test (no leading zeros, whitespace, or floats — avoids SQLite's
+// implicit INTEGER affinity where "01" or "1.0" silently matches id 1).
+function parseCanonicalKeyId(idOrName) {
+  if (typeof idOrName === "number") {
+    return Number.isSafeInteger(idOrName) && idOrName > 0 ? idOrName : null;
+  }
+  const s = String(idOrName ?? "");
+  if (!/^[1-9]\d*$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+// Unambiguous key lookup (ADR 0027, #543).
+// - Canonical positive integers check both `id = ?` and `name = ?`; all other strings check only
+//   `name = ?`.
+// - If >1 active row matches, OR a canonical numeric id matches a revoked row while a different
+//   active row carries that string as its name, throw AmbiguousKeyError so an idempotent retry of
+//   `DELETE /api/keys/1` can never silently hit an active key named "1".
+// - When `activeOnly` is false (read-only lookup via findKey), fall back to revoked rows only if
+//   no active row matched, throwing AmbiguousKeyError if >1 revoked row matches.
+export function resolveKeyTarget(idOrName, { activeOnly = true } = {}) {
+  const d = getDb();
+  const raw = String(idOrName ?? "");
+  const numericId = parseCanonicalKeyId(idOrName);
+
+  const byId = numericId !== null
+    ? d.prepare("SELECT id, name, revoked FROM api_keys WHERE id = ?").get(numericId) || null
+    : null;
+  const byNameAll = d.prepare("SELECT id, name, revoked FROM api_keys WHERE name = ?").all(raw);
+
+  const activeMap = new Map();
+  if (byId && byId.revoked === 0) activeMap.set(byId.id, byId);
+  for (const r of byNameAll) {
+    if (r.revoked === 0) activeMap.set(r.id, r);
+  }
+
+  if (byId && byId.revoked !== 0) {
+    const otherActiveByName = [...activeMap.values()].filter((r) => r.id !== byId.id);
+    if (otherActiveByName.length > 0) {
+      throw new AmbiguousKeyError(raw, [byId, ...otherActiveByName]);
+    }
+  }
+
+  const activeRows = [...activeMap.values()];
+  if (activeRows.length > 1) {
+    throw new AmbiguousKeyError(raw, activeRows);
+  }
+  if (activeRows.length === 1) {
+    return activeRows[0];
+  }
+  if (activeOnly) return null;
+
+  const revokedMap = new Map();
+  if (byId) revokedMap.set(byId.id, byId);
+  for (const r of byNameAll) revokedMap.set(r.id, r);
+  const revokedRows = [...revokedMap.values()];
+  if (revokedRows.length > 1) {
+    throw new AmbiguousKeyError(raw, revokedRows);
+  }
+  return revokedRows.length === 1 ? revokedRows[0] : null;
+}
+
 export function createKey(name) {
   const key = "ocp_" + randomBytes(24).toString("base64url");
   const d = getDb();
-  const stmt = d.prepare("INSERT INTO api_keys (key, name) VALUES (?, ?)");
-  const result = stmt.run(key, name);
+  const stmt = d.prepare("INSERT INTO api_keys (key, key_preview, name) VALUES (?, ?, ?)");
+  const result = stmt.run(hashApiKey(key), formatKeyPreview(key), name);
   return { id: result.lastInsertRowid, key, name };
 }
 
 export const LIST_KEYS_SQL =
-  "SELECT id, substr(key,1,8)||'...'||substr(key,-4) AS keyPreview, name, created_at, revoked, quota_daily, quota_weekly, quota_monthly FROM api_keys ORDER BY created_at DESC";
+  "SELECT id, COALESCE(key_preview, '') AS keyPreview, name, created_at, revoked, quota_daily, quota_weekly, quota_monthly FROM api_keys ORDER BY created_at DESC";
 
 export function listKeys() {
   const d = getDb();
@@ -146,17 +279,20 @@ export function listKeys() {
 
 export function revokeKey(idOrName) {
   const d = getDb();
+  const target = resolveKeyTarget(idOrName, { activeOnly: true });
+  if (!target) return false;
   const stmt = d.prepare(
-    "UPDATE api_keys SET revoked = 1 WHERE (id = ? OR name = ?) AND revoked = 0"
+    "UPDATE api_keys SET revoked = 1 WHERE id = ? AND revoked = 0"
   );
-  return stmt.run(idOrName, idOrName).changes > 0;
+  return stmt.run(target.id).changes > 0;
 }
 
 export function validateKey(key) {
+  if (typeof key !== "string" || !key) return null;
   const d = getDb();
   const row = d.prepare(
     "SELECT id, name FROM api_keys WHERE key = ? AND revoked = 0"
-  ).get(key);
+  ).get(hashApiKey(key));
   return row || null;
 }
 
@@ -486,9 +622,11 @@ export function updateKeyQuota(idOrName, updates = {}) {
   if ("weekly" in updates) { setClauses.push("quota_weekly = ?"); params.push(updates.weekly ?? null); }
   if ("monthly" in updates){ setClauses.push("quota_monthly = ?");params.push(updates.monthly ?? null); }
   if (setClauses.length === 0) return false;
-  params.push(idOrName, idOrName);
+  const target = resolveKeyTarget(idOrName, { activeOnly: true });
+  if (!target) return false;
+  params.push(target.id);
   const result = d.prepare(
-    `UPDATE api_keys SET ${setClauses.join(", ")} WHERE id = ? OR name = ?`
+    `UPDATE api_keys SET ${setClauses.join(", ")} WHERE id = ? AND revoked = 0`
   ).run(...params);
   return result.changes > 0;
 }
@@ -680,10 +818,10 @@ export function getInflightStats() {
   };
 }
 
-// Find a key by id or name (returns { id, name } or null)
+// Find a key unambiguously by id or name (returns { id, name } or null; throws AmbiguousKeyError on collision)
 export function findKey(idOrName) {
-  const d = getDb();
-  return d.prepare("SELECT id, name FROM api_keys WHERE id = ? OR name = ?").get(idOrName, idOrName) || null;
+  const target = resolveKeyTarget(idOrName, { activeOnly: false });
+  return target ? { id: target.id, name: target.name } : null;
 }
 
 export function closeDb() {

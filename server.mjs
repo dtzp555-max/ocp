@@ -32,7 +32,8 @@
  *   CLAUDE_BREAKER_WINDOW        — sliding window duration in ms (default: 300000 = 5min)
  *   CLAUDE_BREAKER_HALF_OPEN_MAX — max concurrent probes in half-open state (default: 2)
  *   PROXY_API_KEY                — Bearer token for API auth (optional)
- *   OCP_REQUIRE_KEY              — "1": in multi mode, refuse a non-loopback request with no Bearer token (ADR 0025)
+ *   OCP_TRUST_LOOPBACK           — "0": disable implicit loopback auth/admin trust (for same-host reverse proxies, ADR 0025)
+ *   OCP_REQUIRE_KEY              — "1": in multi mode, refuse a request entering the multi auth branch with no Bearer token (non-loopback by default, and loopback when OCP_TRUST_LOOPBACK=0, ADR 0028)
  *   CLAUDE_HEARTBEAT_INTERVAL    — SSE heartbeat interval in ms on streaming path (default: 0 = disabled)
  */
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -43,16 +44,16 @@ import { readFileSync, readdirSync, accessSync, existsSync, constants, chmodSync
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { validateKey, recordUsage, getUsageByKey, getUsageTimeline, getRecentUsage, createKey, listKeys, revokeKey, closeDb, checkQuota, updateKeyQuota, getKeyQuota, findKey, cacheHash, getCachedResponse, setCachedResponse, clearCache, getCacheStats, hasCacheControl, singleflight, getInflightStats } from "./keys.mjs";
+import { validateKey, recordUsage, getUsageByKey, getUsageTimeline, getRecentUsage, createKey, listKeys, revokeKey, closeDb, checkQuota, updateKeyQuota, getKeyQuota, findKey, RESERVED_KEY_NAMES, isReservedKeyName, cacheHash, getCachedResponse, setCachedResponse, clearCache, getCacheStats, hasCacheControl, singleflight, getInflightStats } from "./keys.mjs";
 import { DEFAULT_PORT } from "./lib/constants.mjs";
 import { StructuredOutputError, detectStructuredOutput, validateJsonSchemaSafe, extractJsonPayload, structuredSystemInstruction, resolveMaxAttempts } from "./lib/structured-output.mjs";
 import { scheduleKillEscalation, killChildTree } from "./lib/child-tree.mjs";
-import { isLoopbackBind } from "./lib/net.mjs";
+import { isLoopbackBind, openLanSafetyError } from "./lib/net.mjs";
 import { parseAllowedHosts, parseAuthority, matchesDeclared, evaluateOriginGate, parseAllowedOriginSchemes, matchesDeclaredScheme } from "./lib/host-gate.mjs";
 import { classifyToolRequest, countDeclaredTools } from "./lib/tool-support.mjs";
 import { isUpstreamRateLimit, retryAfterSeconds } from "./lib/upstream-errors.mjs";
 import { listUnhonouredFields, CACHE_KEY_ONLY, cliEffort } from "./lib/unhonoured-fields.mjs";
-import { summarizeResultUsage, summarizeRateLimitEvent } from "./lib/cli-usage.mjs";
+import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage } from "./lib/cli-usage.mjs";
 import { selectCredential } from "./lib/credential-source.mjs";
 import { validateTools, extractBridgeToolUses, extractAssistantText, toolUsesToOpenAI, renderToolTurn,
          endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX, buildBridgeConfig } from "./lib/tool-calling.mjs";
@@ -367,8 +368,19 @@ function parseStreamJsonEvent(event, sawTextDelta) {
     // the message ended, not why. A message that ends for any other reason must not end a tool
     // turn early, and this predicate fires on POSITIVE evidence rather than on the absence of more
     // blocks.
-    if (inner?.type === "message_delta" && inner.delta?.stop_reason === "tool_use") {
-      return { toolTurnEnd: true };
+    // #530: these two events also carry the message's token counts, and on a tool turn they are
+    // the only place the counts exist, because that spawn is ended before its `result` event.
+    // Measured on 2.1.333 (tool lane, --include-partial-messages): `message_start` has them in
+    // `message.usage`, and `message_delta` repeats them in `usage` with the final `output_tokens`.
+    // With no recognisable usage both return exactly what they returned before.
+    if (inner?.type === "message_start") {
+      const messageUsage = summarizeResultUsage(inner.message?.usage);
+      return messageUsage ? { messageUsage, messageStart: true } : null;
+    }
+    if (inner?.type === "message_delta") {
+      const messageUsage = summarizeResultUsage(inner.usage);
+      if (inner.delta?.stop_reason === "tool_use") return messageUsage ? { toolTurnEnd: true, messageUsage } : { toolTurnEnd: true };
+      return messageUsage ? { messageUsage } : null;
     }
     // Other stream_event sub-types (content_block_start, message_stop, etc.) — consumed
     return null;
@@ -571,16 +583,22 @@ const CONFIG_EPOCH = cryptoCreateHash("sha256")
   .digest("hex").slice(0, 16);
 const ADMIN_KEY = process.env.OCP_ADMIN_KEY || "";
 const PROXY_ANONYMOUS_KEY = process.env.PROXY_ANONYMOUS_KEY || "";
-// ADR 0025. When "1", AUTH_MODE=multi refuses a non-loopback request that carries no Bearer token
-// (401) instead of admitting it as "anonymous". Default OFF: the keyless arm below has admitted such
-// callers since multi mode shipped, and LAN setups rely on it. Loopback is unchanged (still always
-// admitted), and PROXY_ANONYMOUS_KEY keeps working: it is a token, so it is validated, not keyless.
+// ADR 0025 (#542). Default ON (unset or any value other than "0"): loopback peers bypass
+// shared/multi Bearer rejection, are always admin, and receive `anonymousKey` on /health.
+// Set OCP_TRUST_LOOPBACK=0 when a same-host reverse proxy (nginx/Caddy) connects from
+// 127.0.0.1 / ::1 — otherwise every forwarded remote caller inherits loopback trust.
+const TRUST_LOOPBACK = process.env.OCP_TRUST_LOOPBACK !== "0";
+let _warnedLoopbackForwarded = false;
+// ADR 0028 (#547). When "1", AUTH_MODE=multi refuses a request entering the multi branch with
+// no Bearer token (401) instead of admitting it as "anonymous". Default OFF: the keyless arm
+// below has admitted such callers since multi mode shipped, and LAN setups rely on it. Trusted
+// loopback (isTrustedLocal) stays admitted unless OCP_TRUST_LOOPBACK=0 (ADR 0025), and
+// PROXY_ANONYMOUS_KEY keeps working: it is a token, so it is validated, not keyless.
 const REQUIRE_KEY = process.env.OCP_REQUIRE_KEY === "1";
 // When set to "1", advertise PROXY_ANONYMOUS_KEY in the public /health body so
 // remote `ocp-connect` devices can zero-config auto-discover it (issue #12 §14 Path A).
 // Default OFF: /health is unauthenticated, so advertising hands the shared key to any
-// LAN-reachable device (issue #109 P0). Localhost callers always see it regardless,
-// since localhost is already fully trusted by the auth path.
+// LAN-reachable device (issue #109 P0). Trusted loopback callers see it regardless.
 const ADVERTISE_ANON_KEY = process.env.PROXY_ADVERTISE_ANON_KEY === "1";
 
 // #327, additive under ADR 0012. A non-primary OCP instance names itself.
@@ -1040,12 +1058,36 @@ if (_localToolsBootError) {
   process.exit(1);
 }
 
+// ADR 0026 (#544). Explicit opt-in to allow non-loopback open-auth `-p` boots with host-side
+// tools granted (`AUTH_MODE=none`, `AUTH_MODE=shared` without `PROXY_API_KEY`, or unrecognised
+// mode). Off by default — symmetric with `OCP_TUI_ALLOW_LAN=1`.
+const ALLOW_OPEN_LAN = process.env.OCP_ALLOW_OPEN_LAN === "1";
+
+const _openLanBootError = openLanSafetyError({
+  bindAddress: BIND_ADDRESS,
+  loopbackBind: isLoopbackBind(BIND_ADDRESS),
+  authMode: AUTH_MODE,
+  hasSharedKey: Boolean(PROXY_API_KEY),
+  toolsGranted: TOOLS_GRANTED,
+  tuiMode: TUI_MODE,
+  allowOpenLan: ALLOW_OPEN_LAN,
+});
+if (_openLanBootError) {
+  console.error(`FATAL: ${_openLanBootError}\n  See docs/adr/0026-open-lan-boot-gate.md. Refusing to start.`);
+  process.exit(1);
+}
+const _openLanOverrideActive = ALLOW_OPEN_LAN && !TUI_MODE && !isLoopbackBind(BIND_ADDRESS)
+  && TOOLS_GRANTED && !(AUTH_MODE === "shared" && Boolean(PROXY_API_KEY));
+if (_openLanOverrideActive) {
+  console.warn(`WARNING: OCP_ALLOW_OPEN_LAN=1 — booting non-loopback (${BIND_ADDRESS}) with open auth (${AUTH_MODE}) and host-side tools granted (ADR 0026)`);
+}
+
 if (PROXY_ANONYMOUS_KEY && AUTH_MODE !== "multi") {
   console.warn("WARNING: PROXY_ANONYMOUS_KEY is set but AUTH_MODE is not 'multi' — anonymous key will be ignored");
 }
 
-if (REQUIRE_KEY && AUTH_MODE === "multi" && PROXY_ANONYMOUS_KEY && process.env.PROXY_ADVERTISE_ANON_KEY === "1") {
-  console.warn("WARNING: OCP_REQUIRE_KEY=1 with PROXY_ANONYMOUS_KEY and PROXY_ADVERTISE_ANON_KEY=1 — /health hands the anonymous key to anyone, so keyless callers are refused but anyone can still get in (ADR 0025)");
+if (REQUIRE_KEY && AUTH_MODE === "multi" && PROXY_ANONYMOUS_KEY && ADVERTISE_ANON_KEY) {
+  console.warn("WARNING: OCP_REQUIRE_KEY=1 with PROXY_ANONYMOUS_KEY and PROXY_ADVERTISE_ANON_KEY=1 — /health hands the anonymous key to anyone, so keyless callers are refused but anyone can still get in (ADR 0028)");
 }
 
 if (REQUIRE_KEY && AUTH_MODE !== "multi") {
@@ -1054,6 +1096,16 @@ if (REQUIRE_KEY && AUTH_MODE !== "multi") {
 
 if (AUTH_MODE === "shared" && !PROXY_API_KEY) {
   console.warn("WARNING: AUTH_MODE=shared but PROXY_API_KEY is not set — all requests will pass unauthenticated");
+}
+
+if (!TRUST_LOOPBACK && AUTH_MODE === "none") {
+  console.warn("WARNING: OCP_TRUST_LOOPBACK=0 is set but AUTH_MODE is 'none' — no auth is configured to enforce (ADR 0025)");
+}
+if (!TRUST_LOOPBACK && AUTH_MODE === "shared" && !PROXY_API_KEY) {
+  console.warn("WARNING: OCP_TRUST_LOOPBACK=0 with AUTH_MODE=shared but PROXY_API_KEY is unset — requests still pass unauthenticated (ADR 0025)");
+}
+if (!TRUST_LOOPBACK && AUTH_MODE === "multi" && !ADMIN_KEY) {
+  console.warn("WARNING: OCP_TRUST_LOOPBACK=0 with AUTH_MODE=multi and no OCP_ADMIN_KEY — admin endpoints (/settings, /logs, /api/keys, /cache) will be unreachable until OCP_ADMIN_KEY is set (ADR 0025)");
 }
 
 const VERSION = _pkg.version;
@@ -2458,6 +2510,7 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
     let sawTextDelta = false;
     let resultEventSeen = false;
     let resultUsage = null; // #512
+    let messageUsage = null; // #530: the latest message's counts, from message_start / message_delta
     let stderr = "";
     // ADR 0022: set when the model called a bridged tool. The spawn is ended on purpose at that
     // point, so `close` must read this BEFORE treating a non-zero exit as a failure.
@@ -2512,6 +2565,12 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
       for (const event of events) {
         const parsed = parseStreamJsonEvent(event, sawTextDelta);
         if (!parsed) continue;
+        // #530: kept for a tool turn, which never sees `result`. message_start opens a new message;
+        // message_delta refines the one in progress.
+        if (parsed.messageUsage) {
+          messageUsage = parsed.messageStart ? parsed.messageUsage : { ...(messageUsage || {}), ...parsed.messageUsage };
+          if (!parsed.toolTurnEnd) continue;
+        }
         if (parsed.toolUses) {
           // Only a tool-bridge spawn acts on these. A spawn with no bridge cannot legitimately emit
           // an mcp__ocp__ call, but the parser is shared and a fake can, so the guard is here where
@@ -2649,7 +2708,8 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
         recordModelSuccess(cliModel, elapsed);
         breakerRecordSuccess(cliModel);
         noteAuthVerifiedByRequest();
-        logEvent("info", "claude_ok", { model: cliModel, chars: toolText.length, elapsed, toolCalls: toolCalls.length, session: convId ? convId.slice(0, 12) + "..." : "none" });
+        logEvent("info", "claude_ok", { model: cliModel, chars: toolText.length, elapsed, toolCalls: toolCalls.length, session: convId ? convId.slice(0, 12) + "..." : "none", ...(messageUsage || {}) });
+        if (opts.usageOut) opts.usageOut.usage = toOpenAIUsage(messageUsage); // #530
         resolve({ toolCalls, text: toolText });
         return;
       }
@@ -2664,6 +2724,7 @@ async function callClaude(model, messages, conversationId, keyName, res, opts = 
         breakerRecordSuccess(cliModel);
         noteAuthVerifiedByRequest(); // #308: a completed request is conclusive evidence the credential works
         logEvent("info", "claude_ok", { model: cliModel, chars: assembledText.length, elapsed, session: convId ? convId.slice(0, 12) + "..." : "none", ...(resultUsage || {}) });
+        if (opts.usageOut) opts.usageOut.usage = toOpenAIUsage(resultUsage || messageUsage); // #530
         resolve(assembledText);
       }
     });
@@ -3254,6 +3315,7 @@ async function callClaudeStreaming(model, messages, conversationId, res, authInf
           id, object: "chat.completion.chunk", created, model,
           choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
         }, hb);
+        sendUsageChunk(res, id, created, model, toOpenAIUsage(resultUsage), hb); // #530
         if (!res.writableEnded && !res.destroyed) {
           res.write("data: [DONE]\n\n");
           res.end();
@@ -3387,19 +3449,18 @@ async function callClaudeStreaming(model, messages, conversationId, res, authInf
   // If client disconnects, kill the process to free resources
   res.on("close", () => {
     hb.stop();
-    // Only escalate when the child is still alive. On the normal-success path res.end()
-    // also fires "close", but the child has usually already exited — skip the spurious
-    // SIGTERM and the 5s kill-timer entirely (a post-exit proc.once("exit") never fires,
-    // so the timer would otherwise leak a closure over proc for 5s per request). (issue #111)
+    // Only signal and escalate when the child is still alive. On the normal-success path
+    // res.end() also fires "close", usually after the child has exited — skip the spurious
+    // SIGTERM and escalation arming entirely. (issue #111)
     if (!proc.killed && proc.exitCode === null && proc.signalCode === null) {
       // #474: the whole group — the client is gone, so nothing waits for 'close' on this lane,
       // and a pipe-holding grandchild must not outlive the request either.
       killChildTree(proc, "SIGTERM");
-      // Mirror the overallTimer escalation (server.mjs ~818): a SIGTERM-resistant child would
-      // otherwise hold its concurrency slot until the request timeout — #37 on the disconnect path. (issue #111)
-      const killTimer = setTimeout(() => killChildTree(proc, "SIGKILL"), 5000);
-      killTimer.unref();
-      proc.once("exit", () => clearTimeout(killTimer));
+      // #551: mirror fireTimeout's escalation via scheduleKillEscalation (lib/child-tree.mjs).
+      // Clearing on proc 'exit' (#111) disarmed the 5s SIGKILL timer as soon as the direct child
+      // died on SIGTERM, leaving any SIGTERM-ignoring grandchild alive in the group;
+      // scheduleKillEscalation cancels only on 'close' when the process group is empty.
+      scheduleKillEscalation(proc, killChildTree);
     }
   });
 }
@@ -3709,18 +3770,33 @@ function respondUpstreamError(res, err) {
   return jsonResponse(res, 500, { error: { message: msg, type: "proxy_error" } });
 }
 
+// #530: OpenAI `stream_options.include_usage` (ChatCompletionStreamOptions). When the client set
+// it, every chunk carries `usage: null` and one extra chunk, with `choices: []` and the request's
+// usage, is sent before `data: [DONE]`. The flag rides on `res` because that is the one object
+// every stream writer already holds. Not set: every frame is byte-identical to before.
 function sendSSE(res, data, hb) {
   hb?.reset();
+  if (res._ocpIncludeUsage && data && data.object === "chat.completion.chunk" && !("usage" in data)) data = { ...data, usage: null };
   res.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
-function completionResponse(res, id, model, content) {
+// The extra chunk. Sent only when there is a real count. A response-cache hit, a structured-output
+// or TUI turn, and a spawn whose CLI reported nothing have none, and a made-up zero would tell a
+// client that sizes its context from this field that the prompt was empty.
+function sendUsageChunk(res, id, created, model, usage, hb) {
+  if (!res._ocpIncludeUsage || !usage || res.writableEnded || res.destroyed) return;
+  sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [], usage }, hb);
+}
+
+// `usage` is toOpenAIUsage()'s mapping of what the spawn's CLI reported, or null, in which case
+// the zeros stay as before (#530).
+function completionResponse(res, id, model, content, usage = null) {
   jsonResponse(res, 200, {
     id, object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   });
 }
 
@@ -3732,13 +3808,13 @@ function completionResponse(res, id, model, content) {
 // text the model wrote in the same message (or null), `toolCalls` is already in OpenAI shape
 // (arguments as a JSON string). finish_reason "tool_calls" is the whole point: it is the value a
 // client branches on, and the one that "stop" was silently standing in for before this ADR.
-function toolCallsResponse(res, id, model, content, toolCalls) {
+function toolCallsResponse(res, id, model, content, toolCalls, usage = null) {
   jsonResponse(res, 200, {
     id, object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message: { role: "assistant", content: content || null, tool_calls: toolCalls }, finish_reason: "tool_calls" }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   });
 }
 
@@ -3746,12 +3822,13 @@ function toolCallsResponse(res, id, model, content, toolCalls) {
 // permitted to arrive in pieces; one chunk carrying each call whole, with its index, is a valid
 // instance of that -- a client accumulates by index and sees exactly one piece. Text first, then
 // the calls, then the finish_reason, then [DONE]: the same order streamStringAsSSE uses.
-function streamToolCallsAsSSE(res, id, model, content, toolCalls) {
+function streamToolCallsAsSSE(res, id, model, content, toolCalls, usage = null) {
   const created = Math.floor(Date.now() / 1000);
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no" });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant", content: content || null }, finish_reason: null }] });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { tool_calls: toolCalls.map((c, i) => ({ index: i, ...c })) }, finish_reason: null }] });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+  sendUsageChunk(res, id, created, model, usage); // #530
   res.write("data: [DONE]\n\n");
   res.end();
 }
@@ -3781,7 +3858,7 @@ function streamRefusalAsSSE(res, id, model, refusal) {
 // Used by: (a) cache-hit replay on the streaming path; (b) TUI-mode streaming
 // (buffered response replayed as SSE so clients get the same wire format).
 // Behaviour is byte-for-byte identical to the original inline cache-replay block.
-function streamStringAsSSE(res, id, model, content) {
+function streamStringAsSSE(res, id, model, content, usage = null) {
   const created = Math.floor(Date.now() / 1000);
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no" });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] });
@@ -3791,6 +3868,7 @@ function streamStringAsSSE(res, id, model, content) {
     sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { content: codepoints.slice(i, i + CHUNK).join("") }, finish_reason: null }] });
   }
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+  sendUsageChunk(res, id, created, model, usage); // #530
   res.write("data: [DONE]\n\n");
   res.end();
 }
@@ -3987,6 +4065,15 @@ async function refreshOAuthToken(refreshToken) {
   }
 }
 
+// Internal Class A /v1/messages rate-limit header probe model (cli.js vE4).
+// Kept decoupled from modelsConfig.aliases.haiku (now claude-haiku-5-5): measured on
+// 2026-11-22 (5h util 0.83) and re-measured on 2026-11-27 (5h util 0.14), claude-haiku-5-5
+// returns HTTP 429 with zero anthropic-ratelimit-* headers on bare max_tokens:1 probes,
+// whereas claude-haiku-4-5-20251001 returns HTTP 200 with all 12 unified rate-limit headers.
+// EXPIRY: switch back to modelsConfig.aliases.haiku once claude-haiku-5-5 returns
+// anthropic-ratelimit-unified-* headers on /v1/messages max_tokens:1 probes.
+const USAGE_PROBE_MODEL = "claude-haiku-4-5-20251001";
+
 async function fetchUsageFromApi() {
   const creds = getOAuthCredentials();
   if (!creds?.accessToken) {
@@ -4005,7 +4092,7 @@ async function fetchUsageFromApi() {
   // Minimal /v1/messages request — we only need the response headers.
   // Mirrors Claude Code cli.js vE4: headers anthropic-ratelimit-unified-{5h,7d}-{utilization,reset}.
   const body = JSON.stringify({
-    model: modelsConfig.aliases.haiku,
+    model: USAGE_PROBE_MODEL,
     max_tokens: 1,
     messages: [{ role: "user", content: "." }],
   });
@@ -4276,8 +4363,8 @@ function getSettings() {
     maxConcurrent:    { value: MAX_CONCURRENT, ...SETTINGS_SCHEMA.maxConcurrent },
     // Stays a plain number: `ocp settings` formats this into a fixed-width column and PATCH
     // takes a single scalar, so a null or a per-model map would break both consumers. When no
-    // override is set this is FALLBACK_PROMPT_CHARS (600,000 today) — the same number this
-    // field reported before ADR 0011, because every non-1M entry is still 200000.
+    // override is set this is FALLBACK_PROMPT_CHARS (3,000,000 today because every model
+    // currently exposed in models.json has a 1M window, which sits above PATCH's 1,000,000 cap).
     maxPromptChars:   { value: MAX_PROMPT_CHARS_OVERRIDE ?? FALLBACK_PROMPT_CHARS, ...SETTINGS_SCHEMA.maxPromptChars },
     cacheTTL:         { value: CACHE_TTL, ...SETTINGS_SCHEMA.cacheTTL },
   };
@@ -4458,18 +4545,19 @@ async function handleToolTurn(req, res, model, messages, conversationId, parsed,
   const promptChars = messages.reduce((a, m) => a + contentToText(m.content).length, 0);
   const mintId = () => `call_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
   try {
-    const r = await callClaude(model, messages, conversationId, req._authKeyName, res, { tools: parsed.tools, effort: cliEffort(parsed.reasoning_effort) });
+    const usageOut = {}; // #530: callClaude leaves what the spawn's CLI reported here
+    const r = await callClaude(model, messages, conversationId, req._authKeyName, res, { tools: parsed.tools, effort: cliEffort(parsed.reasoning_effort), usageOut });
     const id = `chatcmpl-${randomUUID()}`;
     if (r && typeof r === "object" && Array.isArray(r.toolCalls)) {
       const calls = toolUsesToOpenAI(r.toolCalls, mintId);
-      if (stream) streamToolCallsAsSSE(res, id, model, r.text, calls);
-      else toolCallsResponse(res, id, model, r.text, calls);
+      if (stream) streamToolCallsAsSSE(res, id, model, r.text, calls, usageOut.usage);
+      else toolCallsResponse(res, id, model, r.text, calls, usageOut.usage);
       try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model, promptChars, responseChars: JSON.stringify(calls).length, elapsedMs: Date.now() - t0, success: true }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); }
       return;
     }
     const content = typeof r === "string" ? r : "";
-    if (stream) streamStringAsSSE(res, id, model, content);
-    else completionResponse(res, id, model, content);
+    if (stream) streamStringAsSSE(res, id, model, content, usageOut.usage);
+    else completionResponse(res, id, model, content, usageOut.usage);
     try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model, promptChars, responseChars: content.length, elapsedMs: Date.now() - t0, success: true }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); }
   } catch (err) {
     if (err instanceof RequestDisconnectedError) { try { res.end(); } catch {} return; }
@@ -4577,6 +4665,8 @@ async function handleChatCompletions(req, res) {
   // would hand cacheHash a function the day anyone widens that gate or moves this binding.
   const cacheModel = Object.hasOwn(MODEL_MAP, model) ? MODEL_MAP[model] : model;
   const stream = parsed.stream;
+  // #530: OpenAI `stream_options.include_usage`; read by sendSSE and sendUsageChunk.
+  res._ocpIncludeUsage = !!stream && parsed.stream_options?.include_usage === true;
 
   // Issue #311. OCP accepts `tools`/`tool_choice` and never reads them; `server.mjs` emits no
   // tool_calls at all. Under a permissive tool_choice that is spec-conformant — the model MAY call
@@ -5064,7 +5154,10 @@ async function handleChatCompletions(req, res) {
 
   // Select upstream based on TUI_MODE flag. With TUI_MODE===false (default),
   // upstreamCall===callClaude — identical to the pre-TUI code path.
-  const upstreamCall = TUI_MODE ? callClaudeTui : (m, msgs, c, k, r) => callClaude(m, msgs, c, k, r, { effort });
+  // #530: this request's own. A singleflight follower never runs the call, so it reports no usage,
+  // the same as a response-cache hit.
+  const usageOut = {};
+  const upstreamCall = TUI_MODE ? callClaudeTui : (m, msgs, c, k, r) => callClaude(m, msgs, c, k, r, { effort, usageOut });
 
   // Non-streaming path with stampede protection: wrap the upstream call in singleflight
   // when cache is enabled and a hash is present. Concurrent identical requests share
@@ -5091,7 +5184,7 @@ async function handleChatCompletions(req, res) {
       // rejection propagates and the RDE early-return in the catch below ends it quietly.
       (err) => err instanceof RequestDisconnectedError && !res.destroyed);
       const id = `chatcmpl-${randomUUID()}`;
-      completionResponse(res, id, model, content);
+      completionResponse(res, id, model, content, usageOut.usage);
       try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model, promptChars, responseChars: content.length, elapsedMs: Date.now() - t0Usage, success: true }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); }
       return;
     } catch (err) {
@@ -5114,7 +5207,7 @@ async function handleChatCompletions(req, res) {
   try {
     const content = await upstreamCall(model, messages, conversationId, req._authKeyName, res);
     const id = `chatcmpl-${randomUUID()}`;
-    completionResponse(res, id, model, content);
+    completionResponse(res, id, model, content, usageOut.usage);
     try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model, promptChars, responseChars: content.length, elapsedMs: Date.now() - t0Usage, success: true }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); }
   } catch (err) {
     // L1: disconnect-while-queued — same quiet non-error outcome as the singleflight
@@ -5255,32 +5348,50 @@ async function handleRequest(req, res) {
   const isPublicEndpoint = pathname === "/health" || pathname === "/dashboard";
   const remoteAddr = req.socket.remoteAddress || "";
   const isLocalhost = remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
-  let authKeyName = isLocalhost ? "local" : "remote";
+  const isTrustedLocal = isLocalhost && TRUST_LOOPBACK;
+  if (isTrustedLocal && AUTH_MODE !== "none" && !_warnedLoopbackForwarded
+      && (req.headers["x-forwarded-for"] || req.headers["forwarded"])) {
+    _warnedLoopbackForwarded = true;
+    logEvent("warn", "loopback_forwarded_header_seen", {
+      authMode: AUTH_MODE,
+      path: pathname,
+      hint: "Loopback request carries X-Forwarded-For/Forwarded while OCP_TRUST_LOOPBACK is enabled — a same-host reverse proxy bypasses auth and admin gates. Set OCP_TRUST_LOOPBACK=0 (ADR 0025).",
+    });
+  }
+  let authKeyName = isTrustedLocal ? "local" : "remote";
   let authKeyId = null;
+  // ADR 0027 (#543): admin and anonymous auth privileges are decided strictly by which
+  // authentication branch succeeded — NEVER by comparing authKeyName strings (a legacy DB key
+  // named "admin" or "anonymous" must never inherit isAdmin or isAnonCaller status; note
+  // /api/usage single-caller grouping still filters usage_log by callerName, see ADR 0027).
+  let authIsAdmin = false;
+  let authIsAnonymous = false;
 
   if (!isPublicEndpoint) {
     const auth = req.headers["authorization"] || "";
     const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
 
-    if (isLocalhost) {
-      // Localhost always allowed — try to identify key if provided, but never reject
+    if (isTrustedLocal) {
+      // Trusted loopback always allowed — try to identify key if provided, but never reject
       if (token) {
         if (ADMIN_KEY) {
           const adminBuf = Buffer.from(ADMIN_KEY);
           const tokenBuf = Buffer.from(token);
           if (adminBuf.length === tokenBuf.length && timingSafeEqual(adminBuf, tokenBuf)) {
             authKeyName = "admin";
+            authIsAdmin = true;
           }
         }
-        if (authKeyName !== "admin" && PROXY_ANONYMOUS_KEY) {
+        if (!authIsAdmin && PROXY_ANONYMOUS_KEY) {
           // anonymous allowlist (issue #12 §14 Path A) — same check as multi branch
           const anonBuf = Buffer.from(PROXY_ANONYMOUS_KEY);
           const tokenBufA = Buffer.from(token);
           if (anonBuf.length === tokenBufA.length && timingSafeEqual(anonBuf, tokenBufA)) {
             authKeyName = "anonymous";
+            authIsAnonymous = true;
           }
         }
-        if (authKeyName !== "admin" && authKeyName !== "anonymous") {
+        if (!authIsAdmin && !authIsAnonymous) {
           const keyInfo = validateKey(token);
           if (keyInfo) { authKeyName = keyInfo.name; authKeyId = keyInfo.id; }
         }
@@ -5297,26 +5408,24 @@ async function handleRequest(req, res) {
     } else if (AUTH_MODE === "multi") {
       // If a token is provided, validate it; if not, allow as anonymous
       if (token) {
-        let isAdminToken = false;
         if (ADMIN_KEY) {
           const adminBuf = Buffer.from(ADMIN_KEY);
           const tokenBuf2 = Buffer.from(token);
           if (adminBuf.length === tokenBuf2.length && timingSafeEqual(adminBuf, tokenBuf2)) {
             authKeyName = "admin";
-            isAdminToken = true;
+            authIsAdmin = true;
           }
         }
         // === NEW: anonymous allowlist (issue #12 §14 Path A) ===
-        let isAnonymousToken = false;
-        if (!isAdminToken && PROXY_ANONYMOUS_KEY) {
+        if (!authIsAdmin && PROXY_ANONYMOUS_KEY) {
           const anonBuf = Buffer.from(PROXY_ANONYMOUS_KEY);
           const tokenBuf3 = Buffer.from(token);
           if (anonBuf.length === tokenBuf3.length && timingSafeEqual(anonBuf, tokenBuf3)) {
             authKeyName = "anonymous";
-            isAnonymousToken = true;
+            authIsAnonymous = true;
           }
         }
-        if (!isAdminToken && !isAnonymousToken) {
+        if (!authIsAdmin && !authIsAnonymous) {
           const keyInfo = validateKey(token);
           if (!keyInfo) {
             return jsonResponse(res, 401, { error: { message: "Unauthorized: invalid or revoked API key", type: "auth_error" } });
@@ -5328,18 +5437,21 @@ async function handleRequest(req, res) {
         return jsonResponse(res, 401, { error: { message: "Unauthorized: an API key is required (OCP_REQUIRE_KEY=1)", type: "auth_error" } });
       } else {
         authKeyName = "anonymous";
+        authIsAnonymous = true;
       }
     }
   }
 
   req._authKeyName = authKeyName;
   req._authKeyId = authKeyId;
+  req._authIsAdmin = authIsAdmin;
+  req._authIsAnonymous = authIsAnonymous;
 
   // isAdmin computed here (early, before any admin-gated handler) so that
-  // GET /logs, GET /usage, GET /status, PATCH /settings
-  // can all gate on it.  Localhost and explicit admin key are always admin;
-  // in multi-tenant mode only the "admin" named key qualifies.
-  const isAdmin = AUTH_MODE !== "multi" || authKeyName === "admin" || isLocalhost;
+  // GET /logs, GET /usage, GET /status, PATCH /settings, /api/keys*, /cache*
+  // can all gate on it. Trusted loopback and explicit OCP_ADMIN_KEY match are admin;
+  // in multi-tenant mode a DB key NEVER qualifies regardless of its name (ADR 0027).
+  const isAdmin = AUTH_MODE !== "multi" || authIsAdmin || isTrustedLocal;
 
   // GET /v1/models
   if (req.url === "/v1/models" && req.method === "GET") {
@@ -5373,7 +5485,7 @@ async function handleRequest(req, res) {
       claudeBinary: CLAUDE,
       claudeBinaryOk: binaryOk,
       authMode: AUTH_MODE,
-      ...((isLocalhost || ADVERTISE_ANON_KEY) ? { anonymousKey: PROXY_ANONYMOUS_KEY || null } : {}),
+      ...((isTrustedLocal || ADVERTISE_ANON_KEY) ? { anonymousKey: PROXY_ANONYMOUS_KEY || null } : {}),
       auth: effectiveAuthStatus(), // #308: the TTL on a request-verified verdict is applied at read time
       // #327: empty string rather than omitted, so a consumer can tell "primary" from "an older
       // build that does not report this at all" — the same distinction #324's backward-compat
@@ -5551,6 +5663,11 @@ async function handleRequest(req, res) {
     if (!/^[A-Za-z0-9 ._-]{1,64}$/.test(name)) {
       return jsonResponse(res, 400, { error: { message: "Invalid key name: 1-64 chars of letters, digits, space, dot, underscore, hyphen", type: "invalid_request_error" } });
     }
+    // Authorized by ADR 0027 (#543), amending ADR 0017: reserve synthetic caller names so DB keys
+    // cannot collide with synthetic identities in auth or usage_log.
+    if (isReservedKeyName(name)) {
+      return jsonResponse(res, 400, { error: { message: `Invalid key name: "${String(name).trim()}" is reserved (reserved names: ${RESERVED_KEY_NAMES.join(", ")})`, type: "invalid_request_error" } });
+    }
     const newKey = createKey(name);
     return jsonResponse(res, 201, newKey);
   }
@@ -5566,7 +5683,13 @@ async function handleRequest(req, res) {
     // today. See decodeKeySegment for the 404-vs-400 evidence and the ADR 0006 route (a) argument.
     const idOrName = decodeKeySegment(req.url.split("/api/keys/")[1]);
     if (idOrName === null) return jsonResponse(res, 404, { error: "Key not found" });
-    const revoked = revokeKey(idOrName);
+    let revoked;
+    try {
+      revoked = revokeKey(idOrName);
+    } catch (e) {
+      if (e?.code === "AMBIGUOUS_KEY") return jsonResponse(res, 409, { error: e.message });
+      throw e;
+    }
     return jsonResponse(res, 200, { revoked, idOrName });
   }
 
@@ -5619,7 +5742,13 @@ async function handleRequest(req, res) {
       }
     }
     if (Object.keys(quotaFields).length === 0) return jsonResponse(res, 400, { error: "Provide at least one of: daily, weekly, monthly" });
-    const updated = updateKeyQuota(idOrName, quotaFields);
+    let updated;
+    try {
+      updated = updateKeyQuota(idOrName, quotaFields);
+    } catch (e) {
+      if (e?.code === "AMBIGUOUS_KEY") return jsonResponse(res, 409, { error: e.message });
+      throw e;
+    }
     if (!updated) return jsonResponse(res, 404, { error: "Key not found" });
     logEvent("info", "quota_updated", { idOrName, ...quotaFields });
     return jsonResponse(res, 200, { ok: true, idOrName, quota: quotaFields });
@@ -5632,7 +5761,13 @@ async function handleRequest(req, res) {
     // hang identically. Folded in under Iron Rule 11 §11.1 rather than deferred. See decodeKeySegment.
     const idOrName = decodeKeySegment(req.url.split("/api/keys/")[1].replace("/quota", ""));
     if (idOrName === null) return jsonResponse(res, 404, { error: "Key not found" });
-    const keyRow = findKey(idOrName);
+    let keyRow;
+    try {
+      keyRow = findKey(idOrName);
+    } catch (e) {
+      if (e?.code === "AMBIGUOUS_KEY") return jsonResponse(res, 409, { error: e.message });
+      throw e;
+    }
     if (!keyRow) return jsonResponse(res, 404, { error: "Key not found" });
     const quota = getKeyQuota(keyRow.id);
     return jsonResponse(res, 200, { keyId: keyRow.id, quota });
@@ -5653,7 +5788,8 @@ async function handleRequest(req, res) {
     const callerName = req._authKeyName;
 
     // Anonymous callers may never opt into all-keys view, even if they pass ?all=true.
-    const isAnonCaller = callerName === "anonymous";
+    // ADR 0027 (#543): driven by the auth-branch boolean, never by key name string comparison.
+    const isAnonCaller = Boolean(req._authIsAnonymous);
     const fullScope = isAdmin && wantAll && !isAnonCaller;
 
     // scopeName === null when fullScope is true (no filter); otherwise the key_name to filter by.
@@ -6035,7 +6171,9 @@ server.listen(PORT, BIND_ADDRESS, () => {
   console.log(`Auth: ${PROXY_API_KEY ? "enabled (PROXY_API_KEY set)" : "disabled (no PROXY_API_KEY)"}`);
   console.log(`Auth mode: ${AUTH_MODE}${AUTH_MODE === "shared" ? " (PROXY_API_KEY)" : AUTH_MODE === "multi" ? " (per-user keys)" : " (open)"}`);
   console.log(`Bind: ${BIND_ADDRESS}${BIND_ADDRESS === "0.0.0.0" ? " ⚠ LAN-accessible" : ""}`);
-  // ADR 0025: say which way multi mode's keyless arm goes, since the default admits it.
+  if (_openLanOverrideActive) console.log(`Open LAN override: OCP_ALLOW_OPEN_LAN=1 (non-loopback open auth with host-side tools explicitly allowed)`);
+  if (!TRUST_LOOPBACK) console.log(`Loopback trust: disabled (OCP_TRUST_LOOPBACK=0 — loopback callers must authenticate)`);
+  // ADR 0028: say which way multi mode's keyless arm goes, since the default admits it.
   if (AUTH_MODE === "multi") console.log(`Keyless requests: ${REQUIRE_KEY ? "refused (OCP_REQUIRE_KEY=1)" : "admitted as anonymous (OCP_REQUIRE_KEY=1 refuses them)"}`);
   // Which of the three system-prompt wrappers this boot selected. Operator-facing because the
   // choice is invisible otherwise (the prompt travels in a 0600 temp file, #453) and because the

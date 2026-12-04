@@ -5,12 +5,14 @@
  */
 // MUST come before keys.mjs: redirects the key store to a scratch dir (see test-env.mjs).
 import { TEST_OCP_DIR } from "./test-env.mjs";
-import { getDb, getDbPath, createKey, listKeys, LIST_KEYS_SQL, validateKey, recordUsage, checkQuota, updateKeyQuota, getKeyQuota, findKey, cacheHash, getCachedResponse, setCachedResponse, clearCache, getCacheStats, closeDb, hasCacheControl, singleflight, getInflightStats } from "./keys.mjs";
-import { isLoopbackBind } from "./lib/net.mjs";
+import { getDb, getDbPath, createKey, listKeys, LIST_KEYS_SQL, validateKey, revokeKey, RESERVED_KEY_NAMES, isReservedKeyName, AmbiguousKeyError, resolveKeyTarget, recordUsage, checkQuota, updateKeyQuota, getKeyQuota, findKey, cacheHash, getCachedResponse, setCachedResponse, clearCache, getCacheStats, closeDb, hasCacheControl, singleflight, getInflightStats, KEY_HASH_PREFIX, isHashedApiKey, hashApiKey, formatKeyPreview } from "./keys.mjs";
+import { DatabaseSync } from "node:sqlite";
+import vm from "node:vm";
+import { isLoopbackBind, openLanSafetyError, resolveSetupAuthMode } from "./lib/net.mjs";
 import { classifyToolRequest, countDeclaredTools } from "./lib/tool-support.mjs";
 import { isUpstreamRateLimit, retryAfterSeconds } from "./lib/upstream-errors.mjs";
 import { listUnhonouredFields, CACHE_KEY_ONLY, ALWAYS_UNHONOURED, cliEffort, CLI_EFFORT_LEVELS } from "./lib/unhonoured-fields.mjs";
-import { summarizeResultUsage, summarizeRateLimitEvent } from "./lib/cli-usage.mjs";
+import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage } from "./lib/cli-usage.mjs";
 import { selectCredential, isExpired } from "./lib/credential-source.mjs";
 import { validateTools, extractBridgeToolUses, toolUsesToOpenAI, renderToolTurn, endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX as TC_PREFIX, buildBridgeConfig } from "./lib/tool-calling.mjs";
 import { PREFIX as BRIDGE_PREFIX } from "./lib/mcp-bridge.mjs";
@@ -455,6 +457,39 @@ function testSkipped(name, reason) {
   _rawTestSkipped(name, reason);
 }
 
+// ── win32: tests whose premise Windows does not supply ──────────────────────────────────────────
+// #529 runs the proxy natively on Windows, but not the bash `ocp` CLI, the POSIX start.sh launcher
+// (setup.mjs writes start_ocp.cmd there) or TUI mode (refused at boot on win32). A test that drives
+// one of those through bash or /bin/sh fails on Windows for that reason alone, so it registers
+// through these wrappers: on win32 the TOP-LEVEL testSkipped() (the body never runs; the skip is
+// counted and printed with its reason, so a green Windows run does not read as coverage it did not
+// provide), everywhere else the plain test()/testAsync()/ltTest(). The same holds for a test whose
+// premise is a POSIX process or permission model that Windows does not have.
+const ON_WIN32 = process.platform === "win32";
+const WIN32_BASH_OCP = "drives the bash `ocp` CLI, which #529 does not port to Windows";
+const WIN32_START_SH = "runs start.sh, the POSIX launcher; on win32 setup.mjs writes start_ocp.cmd instead";
+const WIN32_TUI_SH = "runs the TUI pane command through /bin/sh; TUI mode is refused at boot on win32";
+const WIN32_SH_CLAUDE = "the fake claude is a /bin/sh script, and server.mjs on win32 spawns only a native .exe CLAUDE_BIN";
+const WIN32_SH_LSOF = "the fake lsof is a bash script run through POSIX sh redirection; win32 execSync uses cmd.exe, and setup.mjs never runs the bind check on win32";
+const WIN32_NO_PGROUP = "win32 has no process groups: defaultGroupEmpty returns false unconditionally, so the real binding cannot be told from an always-occupied stub";
+const WIN32_PS_STATE = "the #374 probe reads `ps -o state=` (zombie/alive) of SIGKILLed children; win32 has no zombie state and no such ps";
+const WIN32_PS_SCAN = "the grandchild scan parses POSIX `ps -eo pid=,ppid=,state=,command=`; win32 has no such process table";
+const WIN32_FAULTS = "win32 resourceUsage() has no context-switch counter and counts soft faults as major ones, so the per-window fault counters and the memory verdict built on them mean nothing there";
+const WIN32_NO_BOOTS = "no live-server test boots server.mjs on win32 (the fake claude is a /bin/sh script), so there is no peak to check";
+const WIN32_UNSTATTABLE = "win32 has no directory search permission: chmod or ACLs cannot make a listed entry unstattable, so the EACCES premise cannot be created";
+function posixTest(reason, name, fn) {
+  if (ON_WIN32) testSkipped(name, reason);
+  else test(name, fn);
+}
+async function posixTestAsync(reason, name, fn) {
+  if (ON_WIN32) testSkipped(name, reason);
+  else await testAsync(name, fn);
+}
+function posixLtTest(reason, name, fn) {
+  if (ON_WIN32) testSkipped(name, reason);
+  else ltTest(name, fn);
+}
+
 console.log("\n=== OCP Feature Tests (Quota + Cache) ===\n");
 
 // Initialize DB
@@ -518,6 +553,90 @@ test("listKeys keyPreview matches the expected redaction of a real key", () => {
   }
 });
 
+test("Quota (#545): createKey stores SHA-256 hash and key_preview; validateKey hashes input and rejects stored hash/empty", () => {
+  assert.equal(KEY_HASH_PREFIX, "sha256:");
+  const created = createKey("hash-unit-545");
+  assert.ok(created.key.startsWith("ocp_"));
+
+  const row = db.prepare("SELECT id, key, key_preview, name FROM api_keys WHERE id = ?").get(created.id);
+  assert.ok(row, "created key row must exist in api_keys");
+  assert.match(row.key, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(isHashedApiKey(row.key), true);
+  assert.equal(row.key, hashApiKey(created.key));
+  assert.notEqual(row.key, created.key, "stored api_keys.key must never hold plaintext");
+  assert.equal(row.key_preview, formatKeyPreview(created.key));
+  assert.equal(row.key_preview, created.key.slice(0, 8) + "..." + created.key.slice(-4));
+
+  const validated = validateKey(created.key);
+  assert.ok(validated, "validateKey(raw) must return { id, name }");
+  assert.deepEqual({ ...validated }, { id: created.id, name: "hash-unit-545" });
+  assert.equal(validateKey(row.key), null, "passing stored sha256 hash to validateKey must return null");
+  assert.equal(validateKey(""), null);
+  assert.equal(validateKey(null), null);
+  assert.equal(validateKey(undefined), null);
+  assert.equal(isHashedApiKey(created.key), false);
+  assert.equal(isHashedApiKey(null), false);
+  assert.equal(isHashedApiKey("sha256:" + "A".repeat(64)), false);
+});
+
+test("Quota (#545): migratePlaintextKeys scrubs multi-page freed SQLite pages and WAL while DB remains open", () => {
+  const dir = ltMkdir();
+  const legacyDbPath = join(dir, "ocp.db");
+  const legacyKeys = [];
+  const preDb = new DatabaseSync(legacyDbPath);
+  try {
+    preDb.exec("PRAGMA journal_mode = WAL");
+    preDb.exec(`
+      CREATE TABLE api_keys (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        revoked INTEGER NOT NULL DEFAULT 0,
+        quota_daily INTEGER DEFAULT NULL,
+        quota_weekly INTEGER DEFAULT NULL,
+        quota_monthly INTEGER DEFAULT NULL
+      );
+    `);
+    const ins = preDb.prepare("INSERT INTO api_keys (key, name) VALUES (?, ?)");
+    for (let i = 0; i < 60; i++) {
+      const k = `ocp_multiPage545_${String(i).padStart(4, "0")}_abcdefghij123456`;
+      legacyKeys.push(k);
+      ins.run(k, `multi-${i}`);
+    }
+  } finally { preDb.close(); }
+
+  const preBytes = _ltRead(legacyDbPath);
+  assert.ok(legacyKeys.every((k) => preBytes.includes(k)), "premise: pre-migration DB holds all 60 plaintext keys");
+
+  try {
+    const keysUrl = pathToFileURL(join(import.meta.dirname, "keys.mjs")).href;
+    const probe = `
+      import { readFileSync, existsSync } from "node:fs";
+      import { getDb, validateKey, closeDb } from ${JSON.stringify(keysUrl)};
+      getDb();
+      const dbBytes = readFileSync(${JSON.stringify(legacyDbPath)});
+      const walPath = ${JSON.stringify(legacyDbPath + "-wal")};
+      const walBytes = existsSync(walPath) ? readFileSync(walPath) : Buffer.alloc(0);
+      const leakedInDb = ${JSON.stringify(legacyKeys)}.filter((k) => dbBytes.includes(k)).length;
+      const leakedInWal = ${JSON.stringify(legacyKeys)}.filter((k) => walBytes.includes(k)).length;
+      const v0 = validateKey(${JSON.stringify(legacyKeys[0])});
+      const v59 = validateKey(${JSON.stringify(legacyKeys[59])});
+      process.stdout.write(JSON.stringify({ leakedInDb, leakedInWal, v0, v59 }));
+      closeDb();
+    `;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", probe], {
+      env: { ...process.env, NODE_ENV: "test", OCP_DIR_OVERRIDE: dir },
+      encoding: "utf8",
+    });
+    const res = JSON.parse(out);
+    assert.equal(res.leakedInDb, 0, "VACUUM + trailing wal_checkpoint must scrub all 60 plaintext keys from ocp.db while still open");
+    assert.equal(res.leakedInWal, 0, "wal_checkpoint(TRUNCATE) must scrub all plaintext keys from ocp.db-wal");
+    assert.equal(res.v0?.name, "multi-0");
+    assert.equal(res.v59?.name, "multi-59");
+  } finally { _ltRmRetry(dir); }
+});
+
 test("checkQuota returns null when no quota set", () => {
   const result = checkQuota(key1.id, key1.name);
   assert.equal(result, null);
@@ -574,10 +693,10 @@ test("updateKeyQuota stores a malicious quota value as bound data, not executabl
   assert.equal(getKeyQuota(key.id).daily.limit, injected);
 });
 
-test("updateKeyQuota with a multi-match idOrName does not clobber the non-targeted row's untouched columns", () => {
+test("updateKeyQuota with a multi-match idOrName refuses with AmbiguousKeyError and modifies zero rows (ADR 0027, supersedes #498 multi-match)", () => {
   const keyB = createKey("clobber-b");
   updateKeyQuota(keyB.id, { weekly: 5 });
-  // keyC's name collides with keyB's numeric id: `id = ? OR name = ?` matches both rows.
+  // keyC's name collides with keyB's numeric id: both rows match idOrName = String(keyB.id).
   const keyC = createKey(String(keyB.id));
   updateKeyQuota(keyC.id, { monthly: 7 });
 
@@ -585,15 +704,71 @@ test("updateKeyQuota with a multi-match idOrName does not clobber the non-target
   const preMatches = db.prepare("SELECT id FROM api_keys WHERE id = ? OR name = ?").all(idOrName, idOrName);
   assert.equal(preMatches.length, 2, "fixture must produce a genuine multi-match");
 
-  const ok = updateKeyQuota(idOrName, { daily: 99 });
-  assert.ok(ok);
+  assert.throws(
+    () => updateKeyQuota(idOrName, { daily: 99 }),
+    (err) => err instanceof AmbiguousKeyError && err.code === "AMBIGUOUS_KEY" && err.matches.length === 2,
+    "ambiguous id/name collision must throw AmbiguousKeyError instead of updating both rows"
+  );
 
   const quotaB = getKeyQuota(keyB.id);
   const quotaC = getKeyQuota(keyC.id);
-  assert.equal(quotaB.daily.limit, 99);
-  assert.equal(quotaB.weekly.limit, 5, "keyB's own weekly quota must be untouched");
-  assert.equal(quotaC.daily.limit, 99);
-  assert.equal(quotaC.monthly.limit, 7, "keyC's monthly quota must survive an update aimed at a field it never set");
+  assert.equal(quotaB.daily.limit, null, "keyB daily quota must remain untouched on ambiguity");
+  assert.equal(quotaB.weekly.limit, 5, "keyB weekly quota must remain intact");
+  assert.equal(quotaC.daily.limit, null, "keyC daily quota must remain untouched on ambiguity");
+  assert.equal(quotaC.monthly.limit, 7, "keyC monthly quota must remain intact");
+});
+
+test("ADR 0027 (#543) unit: isReservedKeyName rejects synthetic names case-insensitively and allows normal names", () => {
+  for (const r of ["admin", "Admin", "ADMIN", " admin ", "anonymous", "LOCAL", "remote", "shared"]) {
+    assert.equal(isReservedKeyName(r), true, `${JSON.stringify(r)} must be reserved`);
+  }
+  for (const ok of ["admin-bot", "my-local", "guest", "team_1", "shared-ci"]) {
+    assert.equal(isReservedKeyName(ok), false, `${JSON.stringify(ok)} must be allowed`);
+  }
+  assert.deepEqual([...RESERVED_KEY_NAMES], ["admin", "anonymous", "local", "remote", "shared"]);
+});
+
+test("ADR 0027 (#543) unit: revokeKey / updateKeyQuota / findKey refuse duplicate names & id/name collisions and honour revoked = 0", () => {
+  // 1. Duplicate active names
+  const dup1 = createKey("dup-team-543");
+  const dup2 = createKey("dup-team-543");
+  assert.throws(() => revokeKey("dup-team-543"), (e) => e.code === "AMBIGUOUS_KEY");
+  assert.throws(() => updateKeyQuota("dup-team-543", { daily: 10 }), (e) => e.code === "AMBIGUOUS_KEY");
+  assert.throws(() => findKey("dup-team-543"), (e) => e.code === "AMBIGUOUS_KEY");
+  assert.ok(validateKey(dup1.key) && validateKey(dup2.key), "neither duplicate key may be revoked on ambiguity");
+
+  // Revoking by unique numeric id revokes ONLY that row
+  assert.equal(revokeKey(dup1.id), true);
+  assert.equal(validateKey(dup1.key), null, "dup1 must be revoked");
+  assert.ok(validateKey(dup2.key), "dup2 must remain active");
+
+  // updateKeyQuota must ignore revoked keys (revoked = 0 filter), while findKey retains
+  // unambiguous historical lookup by revoked numeric id (for GET /api/keys/:id/quota).
+  assert.equal(updateKeyQuota(dup1.id, { daily: 10 }), false, "updateKeyQuota must refuse revoked key");
+  assert.equal(getKeyQuota(dup1.id).daily.limit, null);
+  assert.equal(findKey(dup1.id)?.id, dup1.id, "findKey must resolve an unambiguous revoked numeric id");
+
+  // Key rotation: one revoked + one active of same name is unambiguous and targets the active row
+  assert.equal(updateKeyQuota("dup-team-543", { daily: 15 }), true);
+  assert.equal(getKeyQuota(dup2.id).daily.limit, 15);
+  assert.equal(findKey("dup-team-543").id, dup2.id);
+
+  // 2. Non-canonical numeric string "0<id>" must NOT coerce to numeric id
+  assert.equal(findKey("0" + String(dup2.id)), null, "leading-zero numeric string must not coerce to id");
+
+  // 3. Revoked id colliding with active key named String(id) MUST still refuse (no silent hit on retry)
+  const victim = createKey("id-retry-orig");
+  assert.equal(revokeKey(victim.id), true);
+  const namedAsId = createKey(String(victim.id));
+  assert.throws(
+    () => revokeKey(String(victim.id)),
+    (e) => e.code === "AMBIGUOUS_KEY",
+    "retrying revoke on already-revoked numeric id must not silently revoke active key named that id"
+  );
+  assert.ok(validateKey(namedAsId.key), "active key named after revoked id must remain active");
+  // Clean up by its own unambiguous id
+  assert.equal(revokeKey(namedAsId.id), true);
+  assert.equal(revokeKey(dup2.id), true);
 });
 
 test("checkQuota passes when under limit", () => {
@@ -1445,7 +1620,7 @@ test("doctor falls back to currentVersion when origin/main unreachable (no stale
 // $HOME, for the ones whose whole point is what $HOME does or doesn't contain) and assert on
 // the values it returns. None of them look at source text.
 const _D348_DOCTOR_URL = new URL("./scripts/doctor.mjs", import.meta.url).href;
-const _D348_REPO_ROOT = _ltF2P(new URL(".", import.meta.url)).replace(/\/$/, "");
+const _D348_REPO_ROOT = _ltF2P(new URL(".", import.meta.url)).replace(/[\\/]$/, "");
 
 // Runs the REAL runDoctor in a child process under a caller-controlled environment. A child,
 // not this process, because the fault under test is driven entirely by $HOME/$OCP_DIR and
@@ -1479,7 +1654,7 @@ test("#348: $HOME contains no ocp/ at all and the install is elsewhere → docto
     // homedir()-based resolution could accidentally succeed and this test would prove nothing.
     assert.ok(!testExistsSync(testJoin(fakeHome, "ocp")),
       "premise: the scratch $HOME must not contain an ocp/ directory");
-    const r = _d348RunDoctor({ HOME: fakeHome });
+    const r = _d348RunDoctor({ HOME: fakeHome, USERPROFILE: fakeHome });
     const expected = "v" + JSON.parse(_ltRead(testJoin(_D348_REPO_ROOT, "package.json"), "utf8")).version;
     assert.equal(r.current_version, expected,
       `doctor must read package.json from its OWN tree (${_D348_REPO_ROOT}), not $HOME/ocp`);
@@ -1498,7 +1673,7 @@ test("#348: $HOME contains no ocp/ at all and the install is elsewhere → docto
 test("#348: doctor reports WHICH directory it used, so a wrong answer is visible", () => {
   const fakeHome = mkdtempSync(testJoin(tmpdir(), "ocp-348-home-"));
   try {
-    const r = _d348RunDoctor({ HOME: fakeHome });
+    const r = _d348RunDoctor({ HOME: fakeHome, USERPROFILE: fakeHome });
     const check = r.checks.find(c => c.id === "install_dir");
     assert.ok(check, "doctor must push an install_dir check");
     assert.ok(check.message.includes(_D348_REPO_ROOT),
@@ -2308,9 +2483,9 @@ test("#366 severity: on the DOCUMENTED default layout, $HOME is ONE stray file a
 // default containers, and this fleet's Pi and Oracle hosts run system-level units.
 const _m366IsRoot = typeof process.getuid === "function" && process.getuid() === 0;
 
-if (_m366IsRoot) {
+if (_m366IsRoot || ON_WIN32) {
   testSkipped("#366 review F1: a marker that cannot be STAT'D is diagnosed as unreadable, never as 'not an OCP install'",
-    "running as root — DAC override makes a mode-444 directory readable, so the EACCES premise cannot be created");
+    ON_WIN32 ? WIN32_UNSTATTABLE : "running as root — DAC override makes a mode-444 directory readable, so the EACCES premise cannot be created");
 } else {
 test("#366 review F1: a marker that cannot be STAT'D is diagnosed as unreadable, never as 'not an OCP install'", () => {
   // The flag value was already right; the MESSAGE was catastrophically wrong. On a directory that
@@ -2368,9 +2543,9 @@ test("#366 review F1: a marker that cannot be STAT'D is diagnosed as unreadable,
 // line printed AFTER the corrected one — arguably worse than before, because the wrong advice now
 // comes last. Both branch on `unreadableMarkers`, which until this round had no production
 // consumer at all.
-if (_m366IsRoot) {
+if (_m366IsRoot || ON_WIN32) {
   testSkipped("#366 review F1/B: doctor and runFreshInstall must not tell an operator to delete an install they merely cannot read",
-    "running as root — DAC override makes a mode-444 directory readable, so the EACCES premise cannot be created");
+    ON_WIN32 ? WIN32_UNSTATTABLE : "running as root — DAC override makes a mode-444 directory readable, so the EACCES premise cannot be created");
 } else {
 test("#366 review F1/B: doctor and runFreshInstall must not tell an operator to delete an install they merely cannot read", async () => {
   const root = _m366Mkdtemp(testJoin(tmpdir(), "ocp-366-consumer-"));
@@ -2802,15 +2977,20 @@ test("promptCharBudgetFor: the named model's OWN contextWindow × 3 chars/token"
 // budgets, asserted together — a fix that raised the ceiling globally passes the first
 // assertion and fails the second, and ADR 0009's shipped behaviour fails the first.
 test("promptCharBudgetFor: a 1M model gets 3M chars while a 200k model in the SAME registry still gets 600k (#213)", () => {
+  const mixed = [
+    { id: "claude-opus-5-5", contextWindow: 1000000 },
+    { id: "claude-haiku-4-5-20251001", contextWindow: 200000 },
+  ];
+  assert.equal(promptCharBudgetFor(mixed, "claude-opus-5-5"), 3000000,
+    "1M entry in a mixed registry must get the 3M budget");
+  assert.equal(promptCharBudgetFor(mixed, "claude-haiku-4-5-20251001"), 600000,
+    "200k entry in the SAME registry must keep its 600k ceiling — a global raise turns OCP-side truncation into an upstream rejection");
+
   const spot = JSON.parse(tuiReadFileSync(new URL("./models.json", import.meta.url), "utf8"));
-  assert.equal(promptCharBudgetFor(spot.models, "claude-opus-5"), 3000000,
-    "claude-opus-5 is native 1M in the CLI registry — it must get the large budget");
-  assert.equal(promptCharBudgetFor(spot.models, "claude-sonnet-5"), 3000000,
-    "claude-sonnet-5 is native 1M in the CLI registry — it must get the large budget");
-  assert.equal(promptCharBudgetFor(spot.models, "claude-haiku-4-5-20251001"), 600000,
-    "claude-haiku-4-5 is genuinely 200k — raising ITS ceiling turns OCP-side truncation into an upstream rejection");
-  assert.equal(promptCharBudgetFor(spot.models, "claude-sonnet-4-6"), 600000,
-    "claude-sonnet-4-6 is genuinely 200k");
+  for (const id of ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]) {
+    assert.equal(promptCharBudgetFor(spot.models, id), 3000000,
+      `${id} is native 1M in models.json — it must derive a 3,000,000-char budget`);
+  }
 });
 
 test("promptCharBudgetFor: floor wins over a tiny window; unknown/garbage entries fall back", () => {
@@ -2911,12 +3091,11 @@ test("fallbackPromptCharBudget: SMALLEST known window × 3, so an unknown model 
   assert.equal(fallbackPromptCharBudget(undefined), 150000);
 });
 
-// The number GET /settings reports on the default path must not move: every non-1M entry
-// is still 200000, so the fallback is the same 600000 ADR 0009's max() produced before
-// the 1M windows were declared.
-test("fallbackPromptCharBudget: the live SPOT still yields 600000, so /settings' default-path value is unchanged", () => {
+// The live SPOT now contains only 1M-window models (latest per family), so min(contextWindow) × 3
+// yields 3,000,000 for GET /settings' un-overridden default path.
+test("fallbackPromptCharBudget: the live SPOT yields 3000000 when every exposed model is 1M", () => {
   const spot = JSON.parse(tuiReadFileSync(new URL("./models.json", import.meta.url), "utf8"));
-  assert.equal(fallbackPromptCharBudget(spot.models), 600000);
+  assert.equal(fallbackPromptCharBudget(spot.models), 3000000);
 });
 
 // PR #179 review regression, carried forward: EMPTY env value must mean "use the default"
@@ -3061,8 +3240,8 @@ test("localToolsSafetyError: multi is checked before loopback/anon (most severe 
 // silently reverted with the unit suite still green — the maintainer's #1 rejection pattern.
 import { spawn as _ltSpawn, execFileSync as _ltExecFile } from "node:child_process";
 import { createServer as _ltNetServer, connect as _ltNetConnect } from "node:net";
-import { createServer as _ltHttpServer } from "node:http";
-import { writeFileSync as _ltWrite, chmodSync as _ltChmod, readFileSync as _ltRead, existsSync as _ltExists, rmSync as _ltRm, mkdtempSync as _ltMkdtemp, renameSync as _ltRename, mkdirSync as _ltMkdirSync, realpathSync as _ltRealpath, readdirSync as _ltReaddir } from "node:fs";
+import { createServer as _ltHttpServer, request as _ltHttpRequest } from "node:http";
+import { writeFileSync as _ltWrite, chmodSync as _ltChmod, readFileSync as _ltRead, existsSync as _ltExists, rmSync as _ltRm, mkdtempSync as _ltMkdtemp, renameSync as _ltRename, mkdirSync as _ltMkdirSync, realpathSync as _ltRealpath, readdirSync as _ltReaddir, statSync as _ltStat } from "node:fs";
 import { tmpdir as _ltTmp } from "node:os";
 import { networkInterfaces as _rkInterfaces } from "node:os";
 import { sep as _ltSep } from "node:path";
@@ -3202,6 +3381,45 @@ if [ -n "$TOOL_USE_PARALLEL" ]; then
     printf '%s\\n' '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null}}}'
   fi
   exec sleep 120
+fi
+if [ -n "$FAKE_MSG_USAGE" ]; then
+  # #530: where a spawn started with --include-partial-messages (the tool lane) carries its token
+  # counts. Event order and field placement as measured on claude 2.1.333 (2026-12-01):
+  # message_start has them in message.usage, message_delta repeats them in usage with the final
+  # output_tokens, and a tool turn never reaches a result event because the server ends the spawn
+  # on that message_delta. The numbers are chosen so that every count differs (the measured
+  # cache_read was 0). Modes:
+  #   tool            the measured tool turn
+  #   tool-delta-min  the same, but message_delta carries only output_tokens, so the input counts
+  #                   exist in message_start alone
+  #   text            tools declared and the model answers in text: a delta, the aggregate, then a
+  #                   result that repeats the usage (measured)
+  #   text-no-result  the same, but the result carries no usage
+  case "$FAKE_MSG_USAGE" in
+    tool*)
+      mu='{"input_tokens":2,"cache_creation_input_tokens":866,"cache_read_input_tokens":154,"output_tokens":32}'
+      du='{"input_tokens":2,"cache_creation_input_tokens":866,"cache_read_input_tokens":154,"output_tokens":37}'
+      [ "$FAKE_MSG_USAGE" = "tool-delta-min" ] && du='{"output_tokens":37}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_fake530","usage":'"$mu"'}}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_fake530","name":"mcp__ocp__lookup_build_id","input":{}}}}'
+      printf '%s\\n' '{"type":"assistant","message":{"id":"msg_fake530","stop_reason":null,"content":[{"type":"tool_use","id":"toolu_fake530","name":"mcp__ocp__lookup_build_id","input":{"project":"alpha"}}],"usage":'"$mu"'}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":'"$du"'}}'
+      exec sleep 120;;
+    text*)
+      mu='{"input_tokens":2,"cache_creation_input_tokens":871,"cache_read_input_tokens":50,"output_tokens":1}'
+      du='{"input_tokens":2,"cache_creation_input_tokens":871,"cache_read_input_tokens":50,"output_tokens":4}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_fake531","usage":'"$mu"'}}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}}'
+      printf '%s\\n' '{"type":"assistant","message":{"id":"msg_fake531","stop_reason":null,"content":[{"type":"text","text":"OK"}],"usage":'"$mu"'}}'
+      printf '%s\\n' '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":'"$du"'}}'
+      if [ "$FAKE_MSG_USAGE" = "text-no-result" ]; then
+        printf '%s\\n' '{"type":"result"}'
+      else
+        printf '%s\\n' '{"type":"result","usage":'"$du"'}'
+      fi
+      exit 0;;
+  esac
 fi
 if [ -n "$FAKE_USAGE_EVENTS" ]; then
   # #512: the two events that carry what a spawn cost, in the shape claude 2.1.280 emits them
@@ -4952,6 +5170,17 @@ ltTest("integration (#460): an is_error result counts ONCE on the streaming lane
   } finally { _ltRmRetry(dir); }
 });
 
+// The lever below cannot be ARMED as root: it makes the spawn HOME's parent mode 0500 so that
+// ensureSpawnHome's mkdir fails, and with DAC override that mkdir succeeds -- the spawn then
+// runs with a usable cwd, answers 200, and the "should fail with an unusable cwd" premise
+// assertion reports a defect that is not there. Measured on a root-by-default container: the
+// full suite read 1484 passed / 1 failed with this test the only red, and `--only` on it alone
+// reproduced it, so it is not contention. Same cause and same top-level shape as #366's guard
+// above (`_m366IsRoot`), reused rather than redefined so there is one root predicate.
+if (_m366IsRoot) {
+  testSkipped("integration (#460): an ASYNCHRONOUSLY-failing spawn counts ONCE, not once per handler (was 2)",
+    "running as root — DAC override lets mkdir succeed under a mode-0500 parent, so the unusable-cwd lever cannot be armed");
+} else {
 ltTest("integration (#460): an ASYNCHRONOUSLY-failing spawn counts ONCE, not once per handler (was 2)", async () => {
   if (!LT_POSIX) return;
   const dir = ltMkdir();
@@ -5000,6 +5229,7 @@ ltTest("integration (#460): an ASYNCHRONOUSLY-failing spawn counts ONCE, not onc
     } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "err460-spawnfail", 5000); }
   } finally { _ltRmRetry(dir); }
 });
+}
 
 // THE CONTROL, and it is the one that matters most. A GLOBAL "already counted" flag would pass
 // all three tests above and then silence every subsequent request's error for the life of the
@@ -5569,12 +5799,13 @@ ltTest("integration: AUTH_MODE=multi spawns `--tools \"\"` so the built-in schem
   } finally { _ltRmRetry(dir); }
 });
 
-// ADR 0025 — OCP_REQUIRE_KEY. multi mode's keyless arm (`else { authKeyName = "anonymous" }`) is
-// reached only by a NON-loopback caller: loopback takes the isLocalhost branch first and is always
-// admitted. So this test must send from a non-loopback address, or it would pass on a build where
-// the flag does nothing -- the loopback 200 below is the control that pins exactly that. The
-// address is this machine's own first non-internal IPv4, with the server bound to 0.0.0.0; a
-// runner without one cannot reach the arm at all, so the test is skipped there rather than faked.
+// ADR 0028 — OCP_REQUIRE_KEY. multi mode's keyless arm (`else { authKeyName = "anonymous"; authIsAnonymous = true; }`) is
+// reached only by a NON-loopback caller (while OCP_TRUST_LOOPBACK=1): loopback takes `isTrustedLocal`
+// first and stays admitted. So the first two tests send from a non-internal IPv4, or they would pass on
+// a build where the flag does nothing -- the loopback 200 below is the control that pins exactly that.
+// A runner without a non-internal IPv4 cannot reach the arm without disabling loopback trust, so those two
+// tests skip cleanly via testSkipped(); the third test pins the ADR 0025 + ADR 0028 composition
+// (OCP_TRUST_LOOPBACK=0 + OCP_REQUIRE_KEY=1) directly on 127.0.0.1.
 function _rkLanAddress() {
   for (const list of Object.values(_rkInterfaces())) {
     for (const a of list || []) if (a.family === "IPv4" && !a.internal) return a.address;
@@ -5591,54 +5822,137 @@ async function _rkPost(host, port, headers = {}) {
   } catch (e) { return { status: 0, text: String(e) }; }
 }
 
-ltTest("integration: OCP_REQUIRE_KEY=1 refuses a keyless non-loopback request in multi mode; keyed and loopback still pass", async () => {
-  if (!LT_POSIX) return;
-  const lan = _rkLanAddress();
-  if (!lan) { console.log("    (skipped: no non-internal IPv4 to reach the keyless arm from)"); return; }
+const _rkLan = _rkLanAddress();
+const _rkNoLanReason = "no non-internal IPv4 to reach the keyless arm from";
+const _rkRequireKeyTestName = "integration: OCP_REQUIRE_KEY=1 refuses a keyless non-loopback request in multi mode; keyed and loopback still pass";
+const _rkDefaultTestName = "integration: without OCP_REQUIRE_KEY, multi mode still admits a keyless non-loopback request as anonymous (default unchanged)";
+
+if (ON_WIN32) {
+  testSkipped(_rkRequireKeyTestName, WIN32_SH_CLAUDE);
+  testSkipped(_rkDefaultTestName, WIN32_SH_CLAUDE);
+} else if (!_rkLan) {
+  testSkipped(_rkRequireKeyTestName, _rkNoLanReason);
+  testSkipped(_rkDefaultTestName, _rkNoLanReason);
+} else {
+  ltTest(_rkRequireKeyTestName, async () => {
+    const dir = ltMkdir(); const fake = ltFake(dir);
+    try {
+      const { child, buf, port } = await ltBootFresh({ CLAUDE_AUTH_MODE: "multi", CLAUDE_BIND: "0.0.0.0", OCP_REQUIRE_KEY: "1", CLAUDE_BIN: fake }, dir);
+      try {
+        assert.ok(await ltWait(() => buf.out.includes("Keyless requests: ") || buf.closed || buf.spawnErr), `server never logged keyless-requests banner — ${ltDiag(buf)}`);
+        const banner = buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
+        assert.equal(banner, "Keyless requests: refused (OCP_REQUIRE_KEY=1)", `boot banner: ${banner} — ${ltDiag(buf)}`);
+
+        const keyless = await _rkPost(_rkLan, port);
+        assert.equal(keyless.status, 401, `keyless request from ${_rkLan} was not refused: ${keyless.status} ${keyless.text.slice(0, 200)}`);
+        assert.ok(keyless.text.includes("OCP_REQUIRE_KEY"), `401 body does not name the setting: ${keyless.text.slice(0, 200)}`);
+
+        // Controls: loopback is unchanged (always admitted while OCP_TRUST_LOOPBACK=1), and a real key from the same LAN
+        // address still passes -- so the 401 above is the keyless arm, not "refuse everything".
+        const loop = await _rkPost("127.0.0.1", port);
+        assert.equal(loop.status, 200, `loopback must stay admitted: ${loop.status} ${loop.text.slice(0, 200)}`);
+        const made = await fetch(`http://127.0.0.1:${port}/api/keys`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "rk-test" }) });
+        const { key } = await made.json();
+        assert.ok(key, `no key created (status ${made.status})`);
+        const keyed = await _rkPost(_rkLan, port, { Authorization: `Bearer ${key}` });
+        assert.equal(keyed.status, 200, `a valid key from ${_rkLan} was refused: ${keyed.status} ${keyed.text.slice(0, 200)}`);
+      } finally {
+        child.kill("SIGKILL");
+        await ltDrain(() => buf.closed, "require-key", 5000);
+      }
+    } finally { _ltRmRetry(dir); }
+  });
+
+  ltTest(_rkDefaultTestName, async () => {
+    const dir = ltMkdir(); const fake = ltFake(dir);
+    try {
+      const { child, buf, port } = await ltBootFresh({ CLAUDE_AUTH_MODE: "multi", CLAUDE_BIND: "0.0.0.0", OCP_REQUIRE_KEY: "", CLAUDE_BIN: fake }, dir);
+      try {
+        assert.ok(await ltWait(() => buf.out.includes("Keyless requests: ") || buf.closed || buf.spawnErr), `server never logged keyless-requests banner — ${ltDiag(buf)}`);
+        const banner = buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
+        assert.equal(banner, "Keyless requests: admitted as anonymous (OCP_REQUIRE_KEY=1 refuses them)", `boot banner: ${banner} — ${ltDiag(buf)}`);
+        const keyless = await _rkPost(_rkLan, port);
+        assert.equal(keyless.status, 200, `the default must keep admitting keyless callers: ${keyless.status} ${keyless.text.slice(0, 200)}`);
+      } finally {
+        child.kill("SIGKILL");
+        await ltDrain(() => buf.closed, "require-key-default", 5000);
+      }
+    } finally { _ltRmRetry(dir); }
+  });
+}
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#547, ADR 0028 + ADR 0025): OCP_TRUST_LOOPBACK=0 + OCP_REQUIRE_KEY=1 refuses keyless loopback requests in multi mode while keyed callers pass", async () => {
   const dir = ltMkdir(); const fake = ltFake(dir);
   try {
-    const { child, buf, port } = await ltBootFresh({ CLAUDE_AUTH_MODE: "multi", CLAUDE_BIND: "0.0.0.0", OCP_REQUIRE_KEY: "1", CLAUDE_BIN: fake }, dir);
+    const boot1 = await ltBootFresh(
+      { CLAUDE_AUTH_MODE: "multi", OCP_TRUST_LOOPBACK: "0", OCP_REQUIRE_KEY: "1", OCP_ADMIN_KEY: "test-admin-548", CLAUDE_BIN: fake }, dir);
     try {
-      assert.ok(await ltWait(() => buf.out.includes("listening on")), `server never listened — ${ltDiag(buf)}`);
-      const banner = buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
-      assert.equal(banner, "Keyless requests: refused (OCP_REQUIRE_KEY=1)", `boot banner: ${banner} — ${ltDiag(buf)}`);
+      assert.ok(await ltWait(() => (boot1.buf.out.includes("Loopback trust: disabled") && boot1.buf.out.includes("Keyless requests: ")) || boot1.buf.closed || boot1.buf.spawnErr),
+        `server never logged loopback/keyless banners — ${ltDiag(boot1.buf)}`);
+      const banner = boot1.buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
+      assert.equal(banner, "Keyless requests: refused (OCP_REQUIRE_KEY=1)", `boot banner: ${banner} — ${ltDiag(boot1.buf)}`);
 
-      const keyless = await _rkPost(lan, port);
-      assert.equal(keyless.status, 401, `keyless request from ${lan} was not refused: ${keyless.status} ${keyless.text.slice(0, 200)}`);
-      assert.ok(keyless.text.includes("OCP_REQUIRE_KEY"), `401 body does not name the setting: ${keyless.text.slice(0, 200)}`);
+      const keylessChat = await _rkPost("127.0.0.1", boot1.port);
+      assert.equal(keylessChat.status, 401, `keyless loopback POST /v1/chat/completions must be refused 401: ${keylessChat.status} ${keylessChat.text.slice(0, 200)}`);
+      assert.ok(keylessChat.text.includes("OCP_REQUIRE_KEY"), `401 body must name OCP_REQUIRE_KEY: ${keylessChat.text.slice(0, 200)}`);
 
-      // Controls: loopback is unchanged (always admitted), and a real key from the same LAN
-      // address still passes -- so the 401 above is the keyless arm, not "refuse everything".
-      const loop = await _rkPost("127.0.0.1", port);
-      assert.equal(loop.status, 200, `loopback must stay admitted: ${loop.status} ${loop.text.slice(0, 200)}`);
-      const made = await fetch(`http://127.0.0.1:${port}/api/keys`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "rk-test" }) });
+      const keylessModels = await fetch(`http://127.0.0.1:${boot1.port}/v1/models`);
+      assert.equal(keylessModels.status, 401, `keyless loopback GET /v1/models must be refused 401; got ${keylessModels.status}`);
+      const keylessUsage = await fetch(`http://127.0.0.1:${boot1.port}/usage`);
+      assert.equal(keylessUsage.status, 401, `keyless loopback GET /usage must be refused 401; got ${keylessUsage.status}`);
+
+      const made = await fetch(`http://127.0.0.1:${boot1.port}/api/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer test-admin-548" },
+        body: JSON.stringify({ name: "rk-loop-548" }),
+      });
+      assert.equal(made.status, 201, `admin key must mint key on loopback; got ${made.status}`);
       const { key } = await made.json();
-      assert.ok(key, `no key created (status ${made.status})`);
-      const keyed = await _rkPost(lan, port, { Authorization: `Bearer ${key}` });
-      assert.equal(keyed.status, 200, `a valid key from ${lan} was refused: ${keyed.status} ${keyed.text.slice(0, 200)}`);
+      assert.ok(key, "expected minted key");
+      const keyed = await _rkPost("127.0.0.1", boot1.port, { Authorization: `Bearer ${key}` });
+      assert.equal(keyed.status, 200, `keyed loopback caller must pass: ${keyed.status} ${keyed.text.slice(0, 200)}`);
     } finally {
-      child.kill("SIGKILL");
-      await ltDrain(() => buf.closed, "require-key", 5000);
+      boot1.child.kill("SIGKILL");
+      await ltDrain(() => boot1.buf.closed, "require-key-loopback", 5000);
+    }
+
+    const boot2 = await ltBootFresh(
+      { CLAUDE_AUTH_MODE: "multi", OCP_TRUST_LOOPBACK: "0", OCP_REQUIRE_KEY: "", OCP_ADMIN_KEY: "test-admin-548", CLAUDE_BIN: fake }, dir);
+    try {
+      assert.ok(await ltWait(() => (boot2.buf.out.includes("Loopback trust: disabled") && boot2.buf.out.includes("Keyless requests: ")) || boot2.buf.closed || boot2.buf.spawnErr),
+        `server never logged control banners — ${ltDiag(boot2.buf)}`);
+      const banner = boot2.buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
+      assert.equal(banner, "Keyless requests: admitted as anonymous (OCP_REQUIRE_KEY=1 refuses them)", `control banner: ${banner} — ${ltDiag(boot2.buf)}`);
+      const keylessChat = await _rkPost("127.0.0.1", boot2.port);
+      assert.equal(keylessChat.status, 200, `without OCP_REQUIRE_KEY=1, loopback under OCP_TRUST_LOOPBACK=0 stays admitted as anonymous: ${keylessChat.status} ${keylessChat.text.slice(0, 200)}`);
+    } finally {
+      boot2.child.kill("SIGKILL");
+      await ltDrain(() => boot2.buf.closed, "require-key-loopback-control", 5000);
     }
   } finally { _ltRmRetry(dir); }
 });
 
-ltTest("integration: without OCP_REQUIRE_KEY, multi mode still admits a keyless non-loopback request as anonymous (default unchanged)", async () => {
-  if (!LT_POSIX) return;
-  const lan = _rkLanAddress();
-  if (!lan) { console.log("    (skipped: no non-internal IPv4 to reach the keyless arm from)"); return; }
+posixLtTest(WIN32_SH_CLAUDE, "integration (#547, ADR 0028): OCP_REQUIRE_KEY=1 warns at boot with PROXY_ADVERTISE_ANON_KEY=1 or non-multi AUTH_MODE", async () => {
   const dir = ltMkdir(); const fake = ltFake(dir);
   try {
-    const { child, buf, port } = await ltBootFresh({ CLAUDE_AUTH_MODE: "multi", CLAUDE_BIND: "0.0.0.0", OCP_REQUIRE_KEY: "", CLAUDE_BIN: fake }, dir);
+    const boot1 = await ltBootFresh(
+      { CLAUDE_AUTH_MODE: "multi", OCP_REQUIRE_KEY: "1", PROXY_ANONYMOUS_KEY: "test-anon-548", PROXY_ADVERTISE_ANON_KEY: "1", CLAUDE_BIN: fake }, dir);
     try {
-      assert.ok(await ltWait(() => buf.out.includes("listening on")), `server never listened — ${ltDiag(buf)}`);
-      const banner = buf.out.split("\n").find(l => l.startsWith("Keyless requests: "));
-      assert.equal(banner, "Keyless requests: admitted as anonymous (OCP_REQUIRE_KEY=1 refuses them)", `boot banner: ${banner}`);
-      const keyless = await _rkPost(lan, port);
-      assert.equal(keyless.status, 200, `the default must keep admitting keyless callers: ${keyless.status} ${keyless.text.slice(0, 200)}`);
+      assert.ok(await ltWait(() => boot1.buf.err.includes("OCP_REQUIRE_KEY=1 with PROXY_ANONYMOUS_KEY and PROXY_ADVERTISE_ANON_KEY=1") && boot1.buf.out.includes("Keyless requests: "), 5000),
+        `missing boot warning for OCP_REQUIRE_KEY=1 + PROXY_ADVERTISE_ANON_KEY=1 — ${ltDiag(boot1.buf)}`);
     } finally {
-      child.kill("SIGKILL");
-      await ltDrain(() => buf.closed, "require-key-default", 5000);
+      boot1.child.kill("SIGKILL");
+      await ltDrain(() => boot1.buf.closed, "require-key-warn-adv", 5000);
+    }
+
+    const boot2 = await ltBootFresh(
+      { CLAUDE_AUTH_MODE: "none", OCP_REQUIRE_KEY: "1", CLAUDE_BIN: fake }, dir);
+    try {
+      assert.ok(await ltWait(() => boot2.buf.err.includes("OCP_REQUIRE_KEY=1 is set but AUTH_MODE is not 'multi'") && boot2.buf.out.includes("listening on"), 5000),
+        `missing boot warning for OCP_REQUIRE_KEY=1 + AUTH_MODE=none — ${ltDiag(boot2.buf)}`);
+    } finally {
+      boot2.child.kill("SIGKILL");
+      await ltDrain(() => boot2.buf.closed, "require-key-warn-mode", 5000);
     }
   } finally { _ltRmRetry(dir); }
 });
@@ -6370,7 +6684,7 @@ ltTest("integration: a synchronous pre-spawn throw must not leak stats.activeReq
 // the one the unit describes.
 console.log("\nRequest body cap counts characters, not bytes, and the 413 says which (#310):");
 
-ltTest("integration (#310, the money test): a body far OVER the cap in BYTES but under it in CHARACTERS is admitted", async () => {
+posixLtTest(WIN32_SH_CLAUDE, "integration (#310, the money test): a body far OVER the cap in BYTES but under it in CHARACTERS is admitted", async () => {
   const dir = ltMkdir(); const fake = ltFake(dir);
   const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, CLAUDE_MAX_BODY_SIZE: "1000" }, dir);
   try {
@@ -6393,7 +6707,7 @@ ltTest("integration (#310, the money test): a body far OVER the cap in BYTES but
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
 });
 
-ltTest("integration (#310): a body over the cap in characters is still rejected, and the 413 names the unit it measured", async () => {
+posixLtTest(WIN32_SH_CLAUDE, "integration (#310): a body over the cap in characters is still rejected, and the 413 names the unit it measured", async () => {
   const dir = ltMkdir(); const fake = ltFake(dir);
   const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, CLAUDE_MAX_BODY_SIZE: "1000" }, dir);
   try {
@@ -7628,6 +7942,280 @@ ltTest("integration (#512): claude_spawned carries systemPromptSha, toolsSha onl
   } finally { _ltRmRetry(dir); }
 });
 
+console.log("\n#530: usage on /v1/chat/completions, and stream_options.include_usage:");
+
+// Expected OpenAI `usage` objects for the three fake shapes. U530_PLAIN is U512_RESULT_USAGE
+// (FAKE_USAGE_EVENTS): 10 + 20294 + 13673 = 33977. U530_TOOL and U530_TOOLTEXT are FAKE_MSG_USAGE's
+// tool and text shapes: 2 + 866 + 154 = 1022 and 2 + 871 + 50 = 923.
+const U530_PLAIN = { prompt_tokens: 33977, completion_tokens: 39, total_tokens: 34016, prompt_tokens_details: { cached_tokens: 13673 } };
+const U530_TOOL = { prompt_tokens: 1022, completion_tokens: 37, total_tokens: 1059, prompt_tokens_details: { cached_tokens: 154 } };
+const U530_TOOLTEXT = { prompt_tokens: 923, completion_tokens: 4, total_tokens: 927, prompt_tokens_details: { cached_tokens: 50 } };
+const U530_ZERO = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+const U530_TOOLS = [{ type: "function", function: { name: "lookup_build_id", description: "d", parameters: { type: "object", properties: { project: { type: "string" } } } } }];
+const U530_INJECTED = { stream: true, stream_options: { include_usage: true } };
+
+test("#530 toOpenAIUsage: prompt_tokens is input + cache write + cache read, completion_tokens is output, cached_tokens is the cache-read part", () => {
+  assert.deepEqual(toOpenAIUsage(summarizeResultUsage(U512_RESULT_USAGE)), U530_PLAIN);
+  // Each count on its own, so a term dropped from the sum cannot hide behind the others.
+  assert.deepEqual(toOpenAIUsage({ inputTokens: 1 }), { prompt_tokens: 1, completion_tokens: 0, total_tokens: 1, prompt_tokens_details: { cached_tokens: 0 } });
+  assert.deepEqual(toOpenAIUsage({ cacheWriteTokens: 2 }), { prompt_tokens: 2, completion_tokens: 0, total_tokens: 2, prompt_tokens_details: { cached_tokens: 0 } });
+  assert.deepEqual(toOpenAIUsage({ cacheReadTokens: 4 }), { prompt_tokens: 4, completion_tokens: 0, total_tokens: 4, prompt_tokens_details: { cached_tokens: 4 } });
+  assert.deepEqual(toOpenAIUsage({ outputTokens: 8 }), { prompt_tokens: 0, completion_tokens: 8, total_tokens: 8, prompt_tokens_details: { cached_tokens: 0 } });
+});
+
+test("#530 toOpenAIUsage: null when there is no usable count, so the caller keeps its zeros", () => {
+  for (const v of [undefined, null, 3, "x", [], {}, { other: 5 }, { inputTokens: 0, outputTokens: 0, cacheWriteTokens: 0, cacheReadTokens: 0 }]) {
+    assert.equal(toOpenAIUsage(v), null, JSON.stringify(v));
+  }
+});
+
+test("#530 toOpenAIUsage: a value that is not a count is taken as 0, never added or concatenated", () => {
+  assert.deepEqual(toOpenAIUsage({ inputTokens: "10", cacheWriteTokens: -5, cacheReadTokens: NaN, outputTokens: 7 }),
+    { prompt_tokens: 0, completion_tokens: 7, total_tokens: 7, prompt_tokens_details: { cached_tokens: 0 } });
+  assert.deepEqual(toOpenAIUsage({ inputTokens: 3, outputTokens: Infinity }),
+    { prompt_tokens: 3, completion_tokens: 0, total_tokens: 3, prompt_tokens_details: { cached_tokens: 0 } });
+});
+
+// The live path. One boot per test; `fn` gets the port and the server's output buffer and must do
+// its log waits itself, because the server is killed when it returns. `fakeSrc` replaces the stock
+// fake for the one test that needs a reply the stock fake cannot give.
+async function u530Boot(env, fn, fakeSrc = null) {
+  const dir = ltMkdir();
+  let fake = ltFake(dir);
+  if (fakeSrc) { fake = join(dir, "claude-530"); _ltWrite(fake, fakeSrc); _ltChmod(fake, 0o755); }
+  try {
+    const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, CLAUDE_TIMEOUT: "20000", ...env }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on")), `— ${ltDiag(buf)}`);
+      return await fn(port, buf);
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "u530", 5000); }
+  } finally { _ltRmRetry(dir); }
+}
+async function u530Post(port, body) {
+  const r = await ltPostStatus(port, { model: "sonnet", messages: [{ role: "user", content: "hi" }], ...body });
+  assert.equal(r.status, 200, `${r.status} ${r.text.slice(0, 200)}`);
+  return r.text;
+}
+// An SSE body as its parsed chunks, [DONE] removed. The positive premises come first (#405): a
+// body with no frames, or one that does not end in [DONE], would satisfy every "no such chunk"
+// claim made about it.
+function u530Chunks(text) {
+  const frames = text.split("\n\n").filter(Boolean);
+  assert.ok(frames.length >= 4, `expected at least role, content, finish and [DONE]; got ${frames.length}: ${text.slice(0, 300)}`);
+  assert.equal(frames[frames.length - 1], "data: [DONE]", `the stream must end with [DONE]: ${text.slice(-200)}`);
+  return frames.slice(0, -1).map((f) => { assert.ok(f.startsWith("data: "), f); return JSON.parse(f.slice(6)); });
+}
+const u530IsUsageChunk = (c) => Array.isArray(c.choices) && c.choices.length === 0;
+// Complete log lines only: the last element of the split is a line still being written.
+const u530Log = (buf, ev) => buf.out.split("\n").slice(0, -1).filter((l) => l.includes(`"event":"${ev}"`)).map((l) => JSON.parse(l));
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): a plain non-streaming turn returns the CLI's counts as usage", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_USAGE_EVENTS: "1" }, (port) => u530Post(port, {})));
+  assert.equal(body.choices[0].message.content, "OK", `premise: the turn completed — ${JSON.stringify(body)}`);
+  assert.deepEqual(body.usage, U530_PLAIN);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530 control): a result with no usage keeps the three zeros", async () => {
+  const body = JSON.parse(await u530Boot({}, (port) => u530Post(port, {})));
+  assert.equal(body.choices[0].message.content, "OK", `premise: the turn completed — ${JSON.stringify(body)}`);
+  assert.deepEqual(body.usage, U530_ZERO);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): with stream_options.include_usage exactly one extra chunk carries the usage, with choices [], last before [DONE]", async () => {
+  const chunks = u530Chunks(await u530Boot({ FAKE_USAGE_EVENTS: "1" }, (port) => u530Post(port, U530_INJECTED)));
+  const usageChunks = chunks.filter(u530IsUsageChunk);
+  assert.equal(usageChunks.length, 1, `exactly one chunk with choices [] — ${JSON.stringify(chunks)}`);
+  assert.deepEqual(usageChunks[0].usage, U530_PLAIN);
+  assert.equal(usageChunks[0].object, "chat.completion.chunk");
+  assert.equal(usageChunks[0].id, chunks[0].id, "the usage chunk belongs to the same completion");
+  // Position is its own claim: a usage chunk sent before the finish chunk has the right content.
+  assert.equal(chunks.indexOf(usageChunks[0]), chunks.length - 1, `the usage chunk must be the last frame before [DONE] — ${JSON.stringify(chunks)}`);
+  assert.equal(chunks[chunks.length - 2].choices[0]?.finish_reason, "stop", "it follows the chunk that carries finish_reason");
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): with stream_options.include_usage every other chunk carries usage: null", async () => {
+  const chunks = u530Chunks(await u530Boot({ FAKE_USAGE_EVENTS: "1" }, (port) => u530Post(port, U530_INJECTED)));
+  const others = chunks.filter((c) => !u530IsUsageChunk(c));
+  assert.ok(others.length >= 3, `premise: role, content and finish chunks — ${JSON.stringify(chunks)}`);
+  for (const c of others) {
+    assert.ok("usage" in c, `the key must be present, not omitted — ${JSON.stringify(c)}`);
+    assert.equal(c.usage, null, JSON.stringify(c));
+  }
+  assert.equal(others.map((c) => c.choices[0].delta.content || "").join(""), "OK", "the text is still delivered");
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530 control): without stream_options.include_usage no frame has a usage key and no chunk has empty choices", async () => {
+  const texts = await u530Boot({ FAKE_USAGE_EVENTS: "1" }, async (port) => [
+    await u530Post(port, { stream: true }),
+    await u530Post(port, { stream: true, stream_options: { include_usage: false } }),
+    await u530Post(port, { stream: true, stream_options: null }),
+  ]);
+  for (const text of texts) {
+    const chunks = u530Chunks(text);
+    for (const c of chunks) {
+      // The whole key set, so the stream is shown to be what it was before, not merely usage-free.
+      assert.deepEqual(Object.keys(c).sort(), ["choices", "created", "id", "model", "object"], JSON.stringify(c));
+      assert.equal(c.choices.length, 1, JSON.stringify(c));
+    }
+  }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): include_usage with no count from the CLI sends no usage chunk, and the other chunks still carry usage: null", async () => {
+  const chunks = u530Chunks(await u530Boot({}, (port) => u530Post(port, U530_INJECTED)));
+  assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no count, no usage chunk — ${JSON.stringify(chunks)}`);
+  for (const c of chunks) {
+    assert.ok("usage" in c, `the key must be present, not omitted — ${JSON.stringify(c)}`);
+    assert.equal(c.usage, null, JSON.stringify(c));
+  }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): a tool turn reports the counts of message_start and message_delta, and message_delta's output_tokens wins", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_MSG_USAGE: "tool" }, (port) => u530Post(port, { tools: U530_TOOLS })));
+  assert.equal(body.choices[0].finish_reason, "tool_calls", `premise: a tool turn — ${JSON.stringify(body)}`);
+  assert.equal(body.choices[0].message.tool_calls?.[0]?.function?.name, "lookup_build_id");
+  // completion_tokens 37 is message_delta's; message_start said 32.
+  assert.deepEqual(body.usage, U530_TOOL);
+});
+
+// The Messages API documents message_delta's usage with output_tokens alone; the CLI measured on
+// 2.1.333 repeats all four counts. Both must give the same answer.
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): a message_delta that carries only output_tokens keeps message_start's input counts", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_MSG_USAGE: "tool-delta-min" }, (port) => u530Post(port, { tools: U530_TOOLS })));
+  assert.equal(body.choices[0].finish_reason, "tool_calls", `premise: a tool turn — ${JSON.stringify(body)}`);
+  assert.deepEqual(body.usage, U530_TOOL);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): a streaming tool turn with include_usage sends the usage chunk after the finish_reason chunk", async () => {
+  const chunks = u530Chunks(await u530Boot({ FAKE_MSG_USAGE: "tool" }, (port) => u530Post(port, { ...U530_INJECTED, tools: U530_TOOLS })));
+  assert.equal(chunks.length, 4, `role, tool_calls, finish, usage — ${JSON.stringify(chunks)}`);
+  assert.equal(chunks[1].choices[0].delta.tool_calls?.[0]?.function?.name, "lookup_build_id");
+  assert.equal(chunks[2].choices[0].finish_reason, "tool_calls");
+  assert.ok(u530IsUsageChunk(chunks[3]), `the last chunk has choices [] — ${JSON.stringify(chunks[3])}`);
+  assert.deepEqual(chunks[3].usage, U530_TOOL);
+  for (const c of chunks.slice(0, 3)) assert.equal(c.usage, null, JSON.stringify(c));
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): the claude_ok line of a tool turn carries the four token counts", async () => {
+  const ok = await u530Boot({ FAKE_MSG_USAGE: "tool" }, async (port, buf) => {
+    await u530Post(port, { tools: U530_TOOLS });
+    assert.ok(await ltWait(() => u530Log(buf, "claude_ok").length === 1), `premise: one claude_ok — ${ltDiag(buf)}`);
+    return u530Log(buf, "claude_ok")[0];
+  });
+  assert.equal(ok.toolCalls, 1, `premise: the tool turn's line — ${JSON.stringify(ok)}`);
+  assert.deepEqual({ inputTokens: ok.inputTokens, outputTokens: ok.outputTokens, cacheWriteTokens: ok.cacheWriteTokens, cacheReadTokens: ok.cacheReadTokens },
+    { inputTokens: 2, outputTokens: 37, cacheWriteTokens: 866, cacheReadTokens: 154 }, JSON.stringify(ok));
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): tools declared and the model answers in text — the text arrives once, with the usage", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_MSG_USAGE: "text" }, (port) => u530Post(port, { tools: U530_TOOLS })));
+  assert.equal(body.choices[0].finish_reason, "stop", `premise: a text answer — ${JSON.stringify(body)}`);
+  assert.equal(body.choices[0].message.content, "OK", "the delta and the aggregate are one text, not two");
+  assert.deepEqual(body.usage, U530_TOOLTEXT);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): tools declared, a text answer and a result with no usage — the message's own counts are reported", async () => {
+  const body = JSON.parse(await u530Boot({ FAKE_MSG_USAGE: "text-no-result" }, (port) => u530Post(port, { tools: U530_TOOLS })));
+  assert.equal(body.choices[0].message.content, "OK", `premise: a text answer — ${JSON.stringify(body)}`);
+  assert.deepEqual(body.usage, U530_TOOLTEXT);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): tools declared, a text answer, streaming with include_usage — the replayed stream ends with the usage chunk", async () => {
+  const chunks = u530Chunks(await u530Boot({ FAKE_MSG_USAGE: "text" }, (port) => u530Post(port, { ...U530_INJECTED, tools: U530_TOOLS })));
+  const last = chunks[chunks.length - 1];
+  assert.ok(u530IsUsageChunk(last), `the last chunk has choices [] — ${JSON.stringify(chunks)}`);
+  assert.deepEqual(last.usage, U530_TOOLTEXT);
+  assert.equal(chunks.filter(u530IsUsageChunk).length, 1);
+  assert.equal(chunks.slice(0, -1).map((c) => c.choices[0].delta.content || "").join(""), "OK");
+});
+
+// Decision 3 of #530: a response-cache hit spends nothing upstream, so it reports 0. Three claims
+// in one boot, each the others' control: the miss (which runs through singleflight when the cache
+// is on) has the real counts, the buffered hit has the zeros, the streamed hit has no usage chunk.
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): with the response cache on, the miss reports the real usage; a hit reports 0 and sends no usage chunk", async () => {
+  await u530Boot({ FAKE_USAGE_EVENTS: "1", CLAUDE_CACHE_TTL: "60000" }, async (port, buf) => {
+    const hits = () => u530Log(buf, "cache_hit").length;
+    const miss = JSON.parse(await u530Post(port, {}));
+    assert.equal(hits(), 0, "premise: the first request is a miss");
+    assert.deepEqual(miss.usage, U530_PLAIN, "the miss ran a spawn and reports what it cost");
+
+    const hit = JSON.parse(await u530Post(port, {}));
+    assert.ok(await ltWait(() => hits() === 1), `premise: the second request was a cache hit — ${ltDiag(buf)}`);
+    assert.equal(hit.choices[0].message.content, "OK");
+    assert.deepEqual(hit.usage, U530_ZERO);
+
+    const chunks = u530Chunks(await u530Post(port, U530_INJECTED));
+    assert.ok(await ltWait(() => hits() === 2), `premise: the streamed request was a cache hit — ${ltDiag(buf)}`);
+    assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `a hit sends no usage chunk — ${JSON.stringify(chunks)}`);
+    for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
+  });
+});
+
+// The counts belong to the request whose spawn produced them. Two identical requests that arrive
+// together share one spawn (singleflight, cache on); the one that did not run it spent nothing of
+// its own and reports 0, the same as a cache hit. The fake waits, so the second request arrives
+// while the first one's spawn is still running.
+const U530_FAKE_SLOW = `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi
+sleep 2
+printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"OK"}]}}'
+printf '%s\\n' '{"type":"result","usage":{"input_tokens":10,"cache_creation_input_tokens":20294,"cache_read_input_tokens":13673,"output_tokens":39}}'
+exit 0
+`;
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530): two identical concurrent requests share one spawn — the one that ran it reports the usage, the other reports 0", async () => {
+  await u530Boot({ CLAUDE_CACHE_TTL: "60000" }, async (port, buf) => {
+    const bodies = (await Promise.all([u530Post(port, {}), u530Post(port, {})])).map((t) => JSON.parse(t));
+    assert.ok(await ltWait(() => u530Log(buf, "claude_ok").length === 1), `premise: one claude_ok — ${ltDiag(buf)}`);
+    assert.equal(u530Log(buf, "claude_spawned").length, 1, `premise: the two requests shared one spawn — ${ltDiag(buf)}`);
+    assert.equal(u530Log(buf, "cache_hit").length, 0, "premise: neither request was a cache hit");
+    for (const b of bodies) assert.equal(b.choices[0].message.content, "OK", JSON.stringify(b));
+    const usages = bodies.map((b) => b.usage).sort((x, y) => y.total_tokens - x.total_tokens);
+    assert.deepEqual(usages, [U530_PLAIN, U530_ZERO]);
+  }, U530_FAKE_SLOW);
+});
+
+// NOT covered by #530, pinned so the README's sentence about it is a measurement: the
+// structured-output path does not carry the spawn's counts, whatever the CLI reported. This fake
+// answers with schema-valid JSON AND a result that has usage.
+const U530_FAKE_JSON = `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi
+printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"{\\"ok\\":true}"}]}}'
+printf '%s\\n' '{"type":"result","usage":{"input_tokens":10,"cache_creation_input_tokens":20294,"cache_read_input_tokens":13673,"output_tokens":39}}'
+exit 0
+`;
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530, not covered): a structured-output turn reports 0 and sends no usage chunk, whatever the CLI reported", async () => {
+  const rf = { response_format: { type: "json_object" } };
+  const [buffered, streamed] = await u530Boot({}, async (port) => [await u530Post(port, rf), await u530Post(port, { ...U530_INJECTED, ...rf })], U530_FAKE_JSON);
+  const body = JSON.parse(buffered);
+  assert.equal(body.choices[0].message.content, "{\"ok\":true}", `premise: the structured path answered — ${buffered.slice(0, 300)}`);
+  assert.deepEqual(body.usage, U530_ZERO);
+  const chunks = u530Chunks(streamed);
+  assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no usage chunk — ${JSON.stringify(chunks)}`);
+  for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
+});
+
+// NOT covered by #530 either: a TUI-mode turn is read from the pane's transcript, not from the -p
+// event stream the counts come from. The stub tmux drives one complete turn per request (see
+// ltTuiTmux), so both answers below are real TUI turns, which the two premises establish.
+posixLtTest(WIN32_SH_CLAUDE, "integration (#530, not covered): a TUI-mode turn reports 0 and sends no usage chunk", async () => {
+  const dir = ltMkdir(); const home = ltMkdir(); const fake = ltFake(dir);
+  const tmux = ltTuiTmux(dir);
+  try {
+    const { child, buf, port } = await ltBootFresh({ ...tmux.env, CLAUDE_BIN: fake, HOME: home }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on")), `— ${ltDiag(buf)}`);
+      const body = JSON.parse(await u530Post(port, { messages: [{ role: "user", content: "ping" }] }));
+      assert.equal(body.choices[0].message.content, "PONG", `premise: the stub's transcript text, so the TUI lane answered — ${JSON.stringify(body)} ${ltDiag(buf)}`);
+      assert.ok(tmux.calls().some((c) => c.startsWith("new-session ")), `premise: the stub tmux booted the pane — ${JSON.stringify(tmux.calls())}`);
+      assert.deepEqual(body.usage, U530_ZERO);
+
+      const chunks = u530Chunks(await u530Post(port, { ...U530_INJECTED, messages: [{ role: "user", content: "ping again" }] }));
+      assert.equal(chunks.map((c) => c.choices[0]?.delta?.content || "").join(""), "PONG", `premise: the streamed TUI turn answered — ${JSON.stringify(chunks)}`);
+      assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no usage chunk — ${JSON.stringify(chunks)}`);
+      for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "u530-tui", 5000); }
+  } finally { _ltRmRetry(dir); _ltRmRetry(home); }
+});
+
 console.log("\n#512 PR 2: one content block per message, append-only:");
 
 // An agent conversation as two consecutive requests: step N ends on two parallel tool results; step
@@ -8467,6 +9055,134 @@ ltTest("integration (#474 control): a normal spawn still completes with the deta
   } finally { _ltRmRetry(dir); }
 });
 
+// ── #551: streaming disconnect SIGKILL escalation must survive direct child 'exit' ────────────
+//
+// callClaudeStreaming's res.on("close") used to arm a bare 5 s setTimeout and clear it on
+// `proc.once("exit", ...)`. When a client disconnects mid-stream and `killChildTree(proc, "SIGTERM")`
+// signals the process group, the direct `claude` child dies on SIGTERM and emits 'exit' right away
+// — disarming the 5 s SIGKILL escalation and leaving any SIGTERM-ignoring grandchild alive.
+// Wiring `scheduleKillEscalation(proc, killChildTree)` cancels ONLY when 'close' fires AND the
+// process group is empty (`groupEmpty(proc.pid)`), so a surviving grandchild is still killed 5 s
+// later by SIGKILL — even when it redirected stdio away from the inherited pipes so 'close' fires.
+const LT551_FAKE = `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  echo '{"loggedIn":true}'
+  exit 0
+fi
+echo $$ > "$PARENT_PID_FILE.tmp" && mv "$PARENT_PID_FILE.tmp" "$PARENT_PID_FILE"
+trap '' TERM
+sleep 60 </dev/null >/dev/null 2>&1 &
+GP=$!
+trap - TERM
+echo "$GP" > "$GRANDCHILD_PID_FILE.tmp" && mv "$GRANDCHILD_PID_FILE.tmp" "$GRANDCHILD_PID_FILE"
+cat >/dev/null
+printf '%s\\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello-551"}}}'
+exec sleep 60
+`;
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#551): streaming client disconnect escalates SIGKILL to a SIGTERM-ignoring grandchild", async () => {
+  const dir = ltMkdir();
+  const fake = join(dir, "claude-551");
+  _ltWrite(fake, LT551_FAKE);
+  _ltChmod(fake, 0o755);
+  const parentPidFile = join(dir, "parent.pid");
+  const grandchildPidFile = join(dir, "grandchild.pid");
+  const isEsrch = (pid) => {
+    try { process.kill(pid, 0); return false; }
+    catch (e) { if (e?.code === "ESRCH") return true; throw e; }
+  };
+  try {
+    const { child, buf, port } = await ltBootFresh({
+      CLAUDE_BIN: fake,
+      CLAUDE_TIMEOUT: "30000",
+      PARENT_PID_FILE: parentPidFile,
+      GRANDCHILD_PID_FILE: grandchildPidFile,
+    }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on")), `— ${ltDiag(buf)}`);
+      const psBlind = lt474PsSanity(child.pid);
+      assert.ok(!psBlind, `the liveness oracle is blind on this platform — ${psBlind}`);
+
+      const body = JSON.stringify({ model: "sonnet", stream: true, messages: [{ role: "user", content: "hi" }] });
+      let sseText = "";
+      let respStatus = null;
+      let sseHeaders = null;
+      let reqErr = null;
+      let destroyed = false;
+      const req = _ltHttpRequest({
+        hostname: "127.0.0.1",
+        port,
+        path: "/v1/chat/completions",
+        method: "POST",
+        agent: false,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      }, (res) => {
+        respStatus = res.statusCode;
+        sseHeaders = res.headers;
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => { sseText += chunk; });
+        res.on("error", () => {});
+      });
+      req.on("error", (e) => { if (!destroyed) reqErr = e; });
+      req.end(body);
+
+      assert.ok(await ltWait(() =>
+        reqErr || (_ltExists(parentPidFile) && _ltExists(grandchildPidFile) && sseText.includes("hello-551")),
+        10000),
+        `streaming SSE chunk and pid files did not arrive (status=${respStatus}, sse=${JSON.stringify(sseText.slice(0, 200))}) — ${ltDiag(buf)}`);
+      assert.equal(reqErr, null, `unexpected request error before disconnect: ${reqErr?.message}`);
+      assert.equal(respStatus, 200, `expected 200 SSE response, got ${respStatus}`);
+      assert.match(sseHeaders?.["content-type"] || "", /text\/event-stream/, "expected SSE content-type");
+
+      const pp = parseInt(_ltRead(parentPidFile, "utf8").trim(), 10);
+      const gp = parseInt(_ltRead(grandchildPidFile, "utf8").trim(), 10);
+      assert.ok(Number.isInteger(pp) && pp > 0, `invalid parent pid: ${_ltRead(parentPidFile, "utf8")}`);
+      assert.ok(Number.isInteger(gp) && gp > 0 && gp !== pp, `invalid grandchild pid: ${_ltRead(grandchildPidFile, "utf8")}`);
+
+      const ppStart = lt474Start(pp);
+      const gpStart = lt474Start(gp);
+      assert.ok(lt474Alive(pp, ppStart), `premise: fake claude parent (pid ${pp}) must be alive before disconnect`);
+      assert.ok(lt474Alive(gp, gpStart), `premise: grandchild (pid ${gp}) must be alive before disconnect`);
+      assert.doesNotThrow(() => process.kill(gp, 0), "premise: grandchild must respond to kill(0) before disconnect");
+
+      destroyed = true;
+      const disconnectAt = Date.now();
+      req.destroy();
+
+      // Step 1: direct fake claude child exits promptly on SIGTERM.
+      const parentDied = await ltWait(() => !lt474Alive(pp, ppStart) && isEsrch(pp), 4000);
+      assert.ok(parentDied, `direct fake claude child (pid ${pp}) did not exit on SIGTERM — ${ltDiag(buf)}`);
+
+      // Step 2: SIGTERM-ignoring grandchild initially survives SIGTERM (even after parent exited).
+      await new Promise((r) => setTimeout(r, 200));
+      assert.ok(lt474Alive(gp, gpStart),
+        `premise: SIGTERM-ignoring grandchild (pid ${gp}) died too early on SIGTERM instead of surviving to SIGKILL escalation`);
+      assert.doesNotThrow(() => process.kill(gp, 0),
+        `premise: grandchild (pid ${gp}) must still be alive after SIGTERM`);
+
+      // Step 3: 5 s SIGKILL escalation kills the surviving grandchild (ESRCH within ~8s).
+      const killedByEscalation = await ltWait(() => isEsrch(gp), 8500);
+      const escalationElapsed = Date.now() - disconnectAt;
+      assert.ok(killedByEscalation,
+        `SIGTERM-ignoring grandchild (pid ${gp}) is still alive ${escalationElapsed}ms after disconnect — 5s SIGKILL escalation did not kill the process group — ${lt474KillDiag(grandchildPidFile, buf)}`);
+      assert.throws(() => process.kill(gp, 0), { code: "ESRCH" },
+        `grandchild (pid ${gp}) must throw ESRCH after 5s SIGKILL escalation`);
+      assert.ok(escalationElapsed >= 4500,
+        `grandchild (pid ${gp}) died at ${escalationElapsed}ms — expected ~5s SIGKILL escalation, not initial SIGTERM`);
+    } finally {
+      child.kill("SIGKILL");
+      await ltDrain(() => buf.closed, "551-disconnect", 5000);
+    }
+  } finally {
+    lt474ReapGrandchild(grandchildPidFile);
+    lt474ReapGrandchild(parentPidFile);
+    _ltRmRetry(dir);
+  }
+});
+
 // #512 split this test in two: the rendering is the same on both input paths, but WHERE the
 // continuation note lives is not. Default (OCP_MULTIBLOCK_INPUT on): stdin is one stream-json
 // envelope whose LAST block is the tool result itself, and the note is in the system prompt. Kill
@@ -8772,7 +9488,7 @@ test("#311: a malformed tool_choice is left alone rather than newly rejected", (
   }
 });
 
-ltTest("integration (#311): a forced tool_choice gets a 400 with the spec's error shape; a permissive one still gets a completion", async () => {
+posixLtTest(WIN32_SH_CLAUDE, "integration (#311): a forced tool_choice gets a 400 with the spec's error shape; a permissive one still gets a completion", async () => {
   const dir = ltMkdir(); const fake = ltFake(dir);
   const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake }, dir);
   try {
@@ -9006,22 +9722,15 @@ function ltOverBudgetHistory(big) {
   return [{ role: "user", content: big }, { role: "assistant", content: "ok" }, { role: "user", content: "and the question is this one" }];
 }
 
-// #213 / ADR 0011 — the acceptance case, end-to-end against a real server.mjs child.
+// #213 / ADR 0011 — end-to-end budget check against a real server.mjs child.
 //
-// This is the test the whole change exists to pass, and it is deliberately a PAIR on the same
-// boot: raising the ceiling globally (the naive fix) satisfies the 1M arm and fails the 200k
-// arm, while shipped ADR 0009 behaviour fails the 1M arm. Only a per-model budget passes both.
-//
-// Observable: server.mjs logs `prompt_truncated` at level warn, which logEvent sends to
-// console.error, i.e. the child's stderr — and the entry carries `maxChars`, which IS the
-// budget that was in force. So the assertions read the actual number, not a proxy for it.
-//
-// The spawn counter is what makes the negative arm honest. Asserting "no new truncation line
-// appeared" right after a POST would also pass if the request simply had not been processed
-// yet; `prompt_truncated` is emitted inside messagesToPrompt, which runs BEFORE the CLI spawn,
-// so waiting for the counter to bump proves the request got past the point that would have
-// logged. Wait for the thing you are about to assert.
-ltTest("integration (#213): the SAME oversized prompt is truncated for a 200k model and NOT for a 1M model", async () => {
+// Because every model in models.json currently has a 1M window, promptCharBudgetFor() and
+// FALLBACK_PROMPT_CHARS both resolve to 3,000,000, so live integration tests alone cannot
+// distinguish a per-model lookup from FALLBACK_PROMPT_CHARS at the call site (recorded in
+// AGENTS.md § Wiring-pin ledger; mixed 1M-vs-200k helper differentiation is pinned by the
+// promptCharBudgetFor unit test above). What this test proves live is that 700k prompts pass
+// whole (not truncated at a hardcoded 600k ceiling) and 3.1M prompts truncate at 3000000.
+ltTest("integration (#213): native-1M catalog passes a 700k prompt whole and truncates above 3,000,000 chars", async () => {
   if (!LT_POSIX) return;
   const dir = ltMkdir(); const fake = ltFake(dir); const counter = join(dir, "spawns.txt");
   const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, SP_COUNTER: counter }, dir);
@@ -9030,34 +9739,30 @@ ltTest("integration (#213): the SAME oversized prompt is truncated for a 200k mo
     assert.ok(await ltWait(() => buf.out.includes("listening on")), `did not start: ${buf.err.slice(0, 200)}`);
     _ltWrite(counter, "0");
 
-    // Over the 200k model's 600,000-char ceiling, well under the 1M model's 3,000,000.
+    // Over the historical 600,000-char cap, well under the 1M models' 3,000,000.
     const big = "x".repeat(700000);
 
-    // Arm 1 — genuinely-200k model: MUST truncate, at exactly 600000.
-    await ltPost(port, { model: "claude-haiku-4-5-20251001", messages: ltOverBudgetHistory(big) });
-    assert.ok(await ltWait(() => nTrunc() >= 1, 15000),
-      `claude-haiku-4-5 is 200k native: a 700k-char prompt must be truncated OCP-side. ${ltDiag(buf)}`);
-    const hit = buf.err.split("\n").find(l => l.includes('"prompt_truncated"'));
-    assert.match(hit, /"maxChars":600000/,
-      `the 200k model's ceiling must still be 600000 (contextWindow 200000 x 3) — a global raise would ` +
-      `show 3000000 here and hand this model prompts the upstream will reject. Got: ${hit}`);
-    assert.ok(await ltWait(() => (Number(_ltRead(counter, "utf8")) || 0) >= 1, 9000), "arm 1 reached the spawn");
+    // Arm 1 — claude-haiku-5-5 (1M): must NOT truncate at the old 600k Haiku 4.5 ceiling.
+    await ltPost(port, { model: "claude-haiku-5-5", messages: ltOverBudgetHistory(big) });
+    assert.ok(await ltWait(() => (Number(_ltRead(counter, "utf8")) || 0) >= 1, 15000),
+      `arm 1 must reach the spawn. ${ltDiag(buf)}`);
+    assert.equal(nTrunc(), 0,
+      `claude-haiku-5-5 is native 1M: a 700k-char prompt must pass whole. stderr: ${buf.err.slice(-400)}`);
 
-    // Arm 2 — native-1M model, IDENTICAL prompt: must NOT truncate.
-    await ltPost(port, { model: "claude-opus-5", messages: ltOverBudgetHistory(big) });
+    // Arm 2 — claude-opus-5-5 (1M): IDENTICAL 700k prompt must NOT truncate.
+    await ltPost(port, { model: "claude-opus-5-5", messages: ltOverBudgetHistory(big) });
     assert.ok(await ltWait(() => (Number(_ltRead(counter, "utf8")) || 0) >= 2, 15000),
       `arm 2 must reach the spawn, otherwise the no-truncation assertion below is vacuous. ${ltDiag(buf)}`);
-    assert.equal(nTrunc(), 1,
-      `claude-opus-5 is native 1M: the same 700k-char prompt must pass through WHOLE. A second ` +
-      `prompt_truncated line means the ceiling is still the old global 600000. stderr: ${buf.err.slice(-400)}`);
+    assert.equal(nTrunc(), 0,
+      `claude-opus-5-5 is native 1M: the same 700k-char prompt must pass through WHOLE. stderr: ${buf.err.slice(-400)}`);
 
-    // Arm 3 — the 1M model's budget is a real 3,000,000, not "no ceiling". Proves arm 2 passed
+    // Arm 3 — the 1M model's budget is a real 3,000,000, not "no ceiling". Proves arms 1-2 passed
     // because the budget is larger, not because the guard was disabled.
-    await ltPost(port, { model: "claude-opus-5", messages: ltOverBudgetHistory("y".repeat(3100000)) });
-    assert.ok(await ltWait(() => nTrunc() >= 2, 20000),
-      `claude-opus-5 must still truncate ABOVE its own 3,000,000-char budget — otherwise the guard is ` +
+    await ltPost(port, { model: "claude-opus-5-5", messages: ltOverBudgetHistory("y".repeat(3100000)) });
+    assert.ok(await ltWait(() => nTrunc() >= 1, 20000),
+      `claude-opus-5-5 must still truncate ABOVE its own 3,000,000-char budget — otherwise the guard is ` +
       `off for this model rather than merely wider. ${ltDiag(buf)}`);
-    const hit3 = buf.err.split("\n").filter(l => l.includes('"prompt_truncated"'))[1];
+    const hit3 = buf.err.split("\n").find(l => l.includes('"prompt_truncated"'));
     assert.match(hit3, /"maxChars":3000000/,
       `the 1M model's ceiling must be exactly 3000000 (contextWindow 1000000 x 3). Got: ${hit3}`);
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
@@ -9069,9 +9774,8 @@ ltTest("integration (#213): the SAME oversized prompt is truncated for a 200k mo
 // chosen semantics from a clamp/ceiling reading (which would be a no-op in the raising
 // direction) and from "the override only applies to models without a SPOT entry".
 //
-// It also pins the GET contract that ADR 0011 deliberately did not move: a plain number, and
-// 600000 on the default path — the same value the field reported before the change, because
-// the fallback is the smallest known window x 3.
+// Since every exposed model in models.json is now 1M, GET /settings reports 3,000,000 on
+// the default path (smallest known window × 3).
 ltTest("integration (ADR 0011): /settings maxPromptChars is a GLOBAL override that beats a 1M model's per-model budget", async () => {
   if (!LT_POSIX) return;
   const dir = ltMkdir(); const fake = ltFake(dir); const counter = join(dir, "spawns.txt");
@@ -9082,14 +9786,14 @@ ltTest("integration (ADR 0011): /settings maxPromptChars is a GLOBAL override th
     assert.ok(await ltWait(() => buf.out.includes("listening on")), `did not start: ${buf.err.slice(0, 200)}`);
     _ltWrite(counter, "0");
 
-    // Default path: a plain number, and the pre-ADR-0011 value.
+    // Default path: a plain number matching min(models[].contextWindow) * 3 = 3,000,000.
     const before = await getSettings();
     assert.equal(typeof before.maxPromptChars.value, "number",
       "`ocp settings` formats this into a fixed-width column — it must stay a scalar, never null or a per-model map");
-    assert.equal(before.maxPromptChars.value, 600000,
-      "with no override set, GET /settings must report the fallback (smallest known window x 3) — unchanged by ADR 0011");
+    assert.equal(before.maxPromptChars.value, 3000000,
+      "with no override set, GET /settings must report min(contextWindow) x 3 across live models.json (3,000,000)");
 
-    // Install a global override well BELOW what claude-opus-5 derives on its own (3,000,000).
+    // Install a global override well BELOW what claude-opus-5-5 derives on its own (3,000,000).
     const patch = await fetch(`http://127.0.0.1:${port}/settings`, {
       method: "PATCH", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ maxPromptChars: 200000 }),
@@ -9098,29 +9802,21 @@ ltTest("integration (ADR 0011): /settings maxPromptChars is a GLOBAL override th
     assert.equal((await getSettings()).maxPromptChars.value, 200000, "GET must report the override that was just installed");
 
     // The 1M model must now truncate at the OVERRIDE, not at its own 3,000,000 budget.
-    await ltPost(port, { model: "claude-opus-5", messages: ltOverBudgetHistory("z".repeat(700000)) });
+    await ltPost(port, { model: "claude-opus-5-5", messages: ltOverBudgetHistory("z".repeat(700000)) });
     assert.ok(await ltWait(() => nTrunc() >= 1, 15000),
-      `the global override must apply to claude-opus-5 too — without it a 700k prompt would pass whole. ${ltDiag(buf)}`);
+      `the global override must apply to claude-opus-5-5 too — without it a 700k prompt would pass whole. ${ltDiag(buf)}`);
     const hit = buf.err.split("\n").find(l => l.includes('"prompt_truncated"'));
     assert.match(hit, /"maxChars":200000/,
-      `the override is ABSOLUTE: claude-opus-5's ceiling must be the 200000 that was set, not its derived ` +
+      `the override is ABSOLUTE: claude-opus-5-5's ceiling must be the 200000 that was set, not its derived ` +
       `3000000 and not a min/max blend with it. Got: ${hit}`);
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
 });
 
 // The TUI path takes its budget from a DIFFERENT call site than the -p path
-// (callClaudeTui -> messagesToPrompt, vs spawnClaudeProcess), so covering one does not cover
-// the other: a mutation reverting only callClaudeTui to the global fallback survived the whole
-// suite until this test existed.
-//
-// It needs no tmux and no real claude. messagesToPrompt is the FIRST statement in
-// callClaudeTui, ahead of the semaphore and every tmux/pane operation, so the truncation
-// decision is made and logged before anything that would need a real interactive CLI — the
-// turn failing afterwards is expected and irrelevant (ltPost already tolerates it).
-//
-// BOTH arms assert positively (each waits for a truncation line and then reads its maxChars),
-// so neither can pass vacuously by the request simply not having been processed. Arm 2 is the
-// discriminating one: with a single global budget it would report 600000, not 3000000.
+// (callClaudeTui -> messagesToPrompt, vs spawnClaudeProcess). While every model in models.json
+// is 1M, promptCharBudgetFor and FALLBACK_PROMPT_CHARS both resolve to 3,000,000, so reverting
+// callClaudeTui to FALLBACK_PROMPT_CHARS stays green here (recorded in AGENTS.md § Wiring-pin
+// ledger); this test verifies the TUI lane truncates at 3000000 (not a hardcoded 600k constant).
 ltTest("integration (#213): the TUI path bounds the prompt per model too, not by the global fallback", async () => {
   if (!LT_POSIX) return;
   const dir = ltMkdir(); const fake = ltFake(dir);
@@ -9129,20 +9825,19 @@ ltTest("integration (#213): the TUI path bounds the prompt per model too, not by
   try {
     assert.ok(await ltWait(() => buf.out.includes("listening on")), `did not start: ${buf.err.slice(0, 200)}`);
 
-    // Arm 1 — 200k model, over its 600,000 ceiling.
-    await ltPost(port, { model: "claude-haiku-4-5-20251001", messages: ltOverBudgetHistory("x".repeat(700000)) });
-    assert.ok(await ltWait(() => truncLines().length >= 1, 20000),
-      `the TUI path must still truncate a 700k prompt for a 200k model. ${ltDiag(buf)}`);
-    assert.match(truncLines()[0], /"maxChars":600000/,
-      `TUI ceiling for claude-haiku-4-5 must be 600000. Got: ${truncLines()[0]}`);
+    // Arm 1 — claude-haiku-5-5 (1M), over its 3,000,000 ceiling.
+    await ltPost(port, { model: "claude-haiku-5-5", messages: ltOverBudgetHistory("x".repeat(3100000)) });
+    assert.ok(await ltWait(() => truncLines().length >= 1, 25000),
+      `the TUI path must truncate a 3.1M prompt for claude-haiku-5-5. ${ltDiag(buf)}`);
+    assert.match(truncLines()[0], /"maxChars":3000000/,
+      `TUI ceiling for claude-haiku-5-5 must be 3000000. Got: ${truncLines()[0]}`);
 
-    // Arm 2 — 1M model, over its own 3,000,000 ceiling. Under a global budget this reads 600000.
-    await ltPost(port, { model: "claude-opus-5", messages: ltOverBudgetHistory("y".repeat(3100000)) });
+    // Arm 2 — claude-opus-5-5 (1M), over its 3,000,000 ceiling.
+    await ltPost(port, { model: "claude-opus-5-5", messages: ltOverBudgetHistory("y".repeat(3100000)) });
     assert.ok(await ltWait(() => truncLines().length >= 2, 25000),
-      `the TUI path must truncate a 3.1M prompt even for a 1M model. ${ltDiag(buf)}`);
+      `the TUI path must truncate a 3.1M prompt even for claude-opus-5-5. ${ltDiag(buf)}`);
     assert.match(truncLines()[1], /"maxChars":3000000/,
-      `TUI ceiling for claude-opus-5 must be its own 3000000, not the global fallback — this is the ` +
-      `assertion that catches callClaudeTui being wired to the wrong budget. Got: ${truncLines()[1]}`);
+      `TUI ceiling for claude-opus-5-5 must be its own 3000000, not a legacy 600000 fallback. Got: ${truncLines()[1]}`);
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
 });
 
@@ -9154,9 +9849,9 @@ ltTest("integration (#213): the TUI path bounds the prompt per model too, not by
 ltTest("integration (ADR 0024): an over-budget NEWEST message is refused with 400 context_length_exceeded before any spawn; history is still trimmed", async () => {
   if (!LT_POSIX) return;
   const dir = ltMkdir(); const fake = ltFake(dir); const counter = join(dir, "spawns.txt"); const stdinFile = join(dir, "stdin.txt");
-  const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, SP_COUNTER: counter, STDIN_CAPTURE: stdinFile }, dir);
+  const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, SP_COUNTER: counter, STDIN_CAPTURE: stdinFile, CLAUDE_MAX_PROMPT_CHARS: "600000" }, dir);
   const spawns = () => Number(_ltExists(counter) ? _ltRead(counter, "utf8") : 0) || 0;
-  const HAIKU = "claude-haiku-4-5-20251001"; // 200k window -> 600000-char budget
+  const HAIKU = "claude-haiku-5-5"; // bounded to 600000 chars via CLAUDE_MAX_PROMPT_CHARS above
   const PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
   const refused = async (label, body) => {
     const r = await ltPostStatus(port, { model: HAIKU, ...body });
@@ -9212,8 +9907,8 @@ ltTest("integration (ADR 0024): an over-budget NEWEST message is refused with 40
 ltTest("integration (ADR 0024): the TUI path refuses an over-budget newest message too, counting inline system messages", async () => {
   if (!LT_POSIX) return;
   const dir = ltMkdir(); const fake = ltFake(dir);
-  const { child, buf, port } = await ltBootFresh({ CLAUDE_TUI_MODE: "true", CLAUDE_BIN: fake }, dir);
-  const HAIKU = "claude-haiku-4-5-20251001";
+  const { child, buf, port } = await ltBootFresh({ CLAUDE_TUI_MODE: "true", CLAUDE_BIN: fake, CLAUDE_MAX_PROMPT_CHARS: "600000" }, dir);
+  const HAIKU = "claude-haiku-5-5";
   try {
     assert.ok(await ltWait(() => buf.out.includes("listening on")), `did not start: ${buf.err.slice(0, 200)}`);
     // Control first: history over budget gets PAST the pre-flight and is truncated by callClaudeTui.
@@ -9246,7 +9941,7 @@ ltTest("integration (ADR 0024, review F1): an image tool turn near the budget is
   const call = { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "f", arguments: "{}" } }] };
   try {
     assert.ok(await ltWait(() => buf.out.includes("listening on")), `did not start: ${buf.err.slice(0, 200)}`);
-    const r = await ltPostStatus(port, { model: "claude-haiku-4-5-20251001", messages: [
+    const r = await ltPostStatus(port, { model: "claude-haiku-5-5", messages: [
       { role: "user", content: [{ type: "text", text: "look" }, img ], }, call,
       { role: "tool", tool_call_id: "c1", content: [{ type: "text", text: "MARK_F1" + "x".repeat(1843) }, img] }] });
     assert.equal(r.status, 200, `a vision tool turn inside the budget must be served, got ${r.status} ${r.text.slice(0, 200)}`);
@@ -9261,7 +9956,7 @@ ltTest("integration (ADR 0024, review F2): in TUI mode the continuation note and
   if (!LT_POSIX) return;
   const dir = ltMkdir(); const fake = ltFake(dir);
   const { child, buf, port } = await ltBootFresh({ CLAUDE_TUI_MODE: "true", CLAUDE_BIN: fake, CLAUDE_MAX_PROMPT_CHARS: "2000" }, dir);
-  const HAIKU = "claude-haiku-4-5-20251001";
+  const HAIKU = "claude-haiku-5-5";
   try {
     assert.ok(await ltWait(() => buf.out.includes("listening on")), `did not start: ${buf.err.slice(0, 200)}`);
     const N = 1900 - "[Tool tool returned]\n".length;
@@ -9315,7 +10010,7 @@ ltTest("integration: a legacyAlias shares ONE cache slot with its canonical targ
     const msgs = [{ role: "user", content: "legacy-alias-probe" }];
     await ltPost(port, { model: "claude-haiku-4-5", messages: msgs });            // legacyAlias
     await ltWait(() => (Number(_ltRead(counter, "utf8")) || 0) >= 1, 3000);
-    await ltPost(port, { model: "claude-haiku-4-5-20251001", messages: msgs });   // canonical
+    await ltPost(port, { model: "claude-haiku-5-5", messages: msgs });            // canonical
     await new Promise(r => setTimeout(r, 600));
     assert.equal(Number(_ltRead(counter, "utf8")) || 0, 1,
       "legacyAliases live in MODEL_MAP too — resolving must collapse them onto the canonical slot");
@@ -12773,7 +13468,7 @@ function lt400SinkFaults(dir, keysPath) {
 test("#400: a store fault inside the sink PROPAGATES out of getRecentUsage instead of being answered with default rows", () => {
   const dir = ltMkdir();
   try {
-    const r = lt400SinkFaults(dir, _ltF2P(new URL("./keys.mjs", import.meta.url)));
+    const r = lt400SinkFaults(dir, new URL("./keys.mjs", import.meta.url).href);
 
     // Control first: the harness reaches the code, and the input-domain path really does substitute.
     assert.equal(r.healthyBadLimit.threw, false,
@@ -13470,7 +14165,7 @@ async function _ltAwaitFreshTick(where) {
     `${where}: a tracer tick must land before the staged block, or the gap measured is not this control's own`);
 }
 
-ltTest("#374 control A: a CPU-BURNING parent block is never named STALL-NO-CPU, and the child it could not reap reads ZOMBIE-UNREAPED", async () => {
+posixLtTest(WIN32_PS_STATE, "#374 control A: a CPU-BURNING parent block is never named STALL-NO-CPU, and the child it could not reap reads ZOMBIE-UNREAPED", async () => {
   const where = "#374-control-A-EXPECTED-CONTROL";
   await _ltAwaitFreshTick(where);
   const { child, buf } = _ltStageChild(["/bin/sleep", "30"], where);
@@ -13525,7 +14220,7 @@ ltTest("#374 control A: a CPU-BURNING parent block is never named STALL-NO-CPU, 
   assert.equal(_ltOpenChildren.has(child.pid), false, "'close' must deregister it");
 });
 
-ltTest("#374 control B: a parent blocked WITHOUT consuming CPU reads STALL-NO-CPU — the same gap, the opposite cause", async () => {
+posixLtTest(WIN32_PS_STATE, "#374 control B: a parent blocked WITHOUT consuming CPU reads STALL-NO-CPU — the same gap, the opposite cause", async () => {
   const where = "#374-control-B-EXPECTED-CONTROL";
   await _ltAwaitFreshTick(where);
   const { child, buf } = _ltStageChild(["/bin/sleep", "30"], where);
@@ -13652,7 +14347,7 @@ test("#374: the mem bands map a per-window majflt delta to all three names, and 
 // — exactly the bug this control exists to catch — it would read AT LEAST the pre-window total
 // rather than below it. The staged burn is kept because it adds margin for free, but nothing is
 // asserted about its size.
-ltTest("#374 control H: a staged gap carries REAL per-window fault counters, bracketed to the gap and not to the process", async () => {
+posixLtTest(WIN32_FAULTS, "#374 control H: a staged gap carries REAL per-window fault counters, bracketed to the gap and not to the process", async () => {
   const where = "#374-control-H-EXPECTED-CONTROL";
   // Burn BEFORE the fresh tick, so it is outside the measured gap by construction.
   _ltBlockBusy(LT_CONTROL_BLOCK_MS);
@@ -13704,7 +14399,7 @@ ltTest("#374 control H: a staged gap carries REAL per-window fault counters, bra
 // recorded by NOTHING in the two drain ledgers. This control stages exactly that — a block with no
 // drain anywhere near it — and asserts the tick ledgered it anyway. It is the difference between a
 // lever that fires on the event and one that watched two 76-90s stalls go past in a green run.
-ltTest("#374 control I: a stall with NO drain watching is still ledgered, by the tick itself", async () => {
+posixLtTest(WIN32_FAULTS, "#374 control I: a stall with NO drain watching is still ledgered, by the tick itself", async () => {
   const where = "#374-control-I-EXPECTED-CONTROL";
   await _ltAwaitFreshTick(where);
   // Premise, checked rather than assumed: a saturated ledger silently stops recording, and this
@@ -13796,7 +14491,7 @@ test("#374: the host snapshot carries the level gauges and a suite-start delta, 
   }
 });
 
-ltTest("#374 control C: a grandchild holding stdout reads REAPED-GONE on a LIVE loop, and the scan names the holder", async () => {
+posixLtTest(WIN32_PS_SCAN, "#374 control C: a grandchild holding stdout reads REAPED-GONE on a LIVE loop, and the scan names the holder", async () => {
   // Marker rather than a directory: the ps filter is on the label. Includes this pid so two
   // concurrent suites cannot match each other's holder. The grandchild lives until RELEASED, not on
   // a fixed timer -- see _ltStageHolder for why the timer lost to the host (#485).
@@ -13849,7 +14544,7 @@ ltTest("#374 control C: a grandchild holding stdout reads REAPED-GONE on a LIVE 
 // between staging and the premise check" exactly, WITHOUT staging the stall itself -- so this adds
 // nothing to the #374 stall ledger, and it is deterministic where the field failure was not.
 // 3000 ms is chosen against the OLD lifetime (2500 ms), not tuned: it has to exceed it, nothing more.
-ltTest("#485: control C's holder outlives a delay longer than its old fixed lifetime, and exits when released", async () => {
+posixLtTest(WIN32_PS_SCAN, "#485: control C's holder outlives a delay longer than its old fixed lifetime, and exits when released", async () => {
   const where = `oc485hold${process.pid}`;   // distinct from control C's marker, so the scans cannot collide
   const { child, buf, release, cleanup } = _ltStageHolder(where);
   try {
@@ -13906,7 +14601,7 @@ ltTest("#374 control F: a child that closes WHILE the drain waits reads CLOSED-B
   assert.ok(await ltWait(() => _ltOpenChildren.size === 0, 10000),
     "premise: no earlier boot is still registered, or openAtStart is not this control's");
   const beforeTimeouts = _ltDrainTimeouts.length;
-  const { child, buf } = _ltStageChild(["/bin/sleep", "30"], where);
+  const { child, buf } = _ltStageChild([process.execPath, "-e", "setTimeout(() => {}, 30000)"], where);
   try {
     assert.equal(_ltOpenChildren.size, 1, "premise: exactly the staged child is registered");
     // Killed BEFORE the drain and never awaited, so it closes while the drain is waiting and the
@@ -13951,7 +14646,7 @@ ltTest("#374 control G: a drain that was never waiting on a child says NO-CHILD-
     "and the printed diagnosis must say so");
 });
 
-ltTest("#374 control D: a real ltDrain timeout carries the probe and the tracer, and a still-running child reads ALIVE", async () => {
+posixLtTest(WIN32_PS_STATE, "#374 control D: a real ltDrain timeout carries the probe and the tracer, and a still-running child reads ALIVE", async () => {
   const where = "#374-control-D-EXPECTED-CONTROL";
   const { child, buf } = _ltStageChild(["/bin/sleep", "30"], where);
   try {
@@ -14135,7 +14830,7 @@ if (process.platform === "darwin") {
 // _ltPeakBoots holds its final value by the time this reads it. Mutation-proof: bypass the
 // _ltQueue chain (return fn() directly from ltTest, or seed the chain with a stale/no-op
 // promise) and multiple ltBoot calls overlap, pushing this above 1.
-ltTest("integration: ltTest serialization keeps peak concurrent server.mjs children at 1 (#248)", async () => {
+posixLtTest(WIN32_NO_BOOTS, "integration: ltTest serialization keeps peak concurrent server.mjs children at 1 (#248)", async () => {
   // The predecessor's own test body resolves as soon as its assertions finish, but its
   // `finally { child.kill("SIGKILL"); ... }` only SENDS the signal — 'close' (and this file's
   // own decrement) fires asynchronously afterward. Being queued last guarantees no NEW ltBoot
@@ -15145,7 +15840,7 @@ test("#347 G1: the re-check hint names an invocation that ACCEPTS --post-flight-
   const cmd = postFlightOnlyCommand("v3.14.0");
   assert.ok(!/\bocp update\b/.test(cmd),
     `must not tell the operator to run a full update dispatch; got ${JSON.stringify(cmd)}`);
-  assert.match(cmd, /^node .*scripts\/upgrade\.mjs --post-flight-only v3\.14\.0$/,
+  assert.match(cmd, /^node .*scripts[\\/]upgrade\.mjs --post-flight-only v3\.14\.0$/,
     `must name the invocation ocp:1629 itself uses; got ${JSON.stringify(cmd)}`);
   // Never a guessed ~/ocp: issue #348 is about installs outside $HOME/ocp, where that path is a
   // file that does not exist. The path is this module's own resolved location.
@@ -15164,7 +15859,7 @@ test("#347 G1: the re-check hint names an invocation that ACCEPTS --post-flight-
   assert.ok(caught);
   assert.ok(!/ocp update --post-flight-only/.test(caught.hint),
     `the F1 recovery hint must not carry the flag that ocp update ignores; got hint=${JSON.stringify(caught.hint)}`);
-  assert.ok(caught.hint.includes("scripts/upgrade.mjs --post-flight-only"),
+  assert.ok(caught.hint.includes(join("scripts", "upgrade.mjs") + " --post-flight-only"),
     `it must carry the invocation that works; got hint=${JSON.stringify(caught.hint)}`);
 });
 
@@ -15512,7 +16207,7 @@ test("installAutoStart(darwin, first install): run gets bootout then bootstrap (
 // calls — a mutation that empties the gate, or moves the migration code outside it, makes
 // these calls actually happen, which these tests actually catch.
 test("installAutoStart(darwin, reconfigureOnly, legacy plist present): legacy bootout/unlink never happen (H1)", () => {
-  const legacyPath = "/fake/home/Library/LaunchAgents/ai.openclaw.proxy.plist";
+  const legacyPath = join("/fake/home", "Library", "LaunchAgents", "ai.openclaw.proxy.plist");
   const calls = [];
   const unlinked = [];
   installAutoStart(baseInstallOpts({
@@ -15527,7 +16222,7 @@ test("installAutoStart(darwin, reconfigureOnly, legacy plist present): legacy bo
 });
 
 test("installAutoStart(darwin, first install, legacy plist present): legacy IS migrated away (positive-path control)", () => {
-  const legacyPath = "/fake/home/Library/LaunchAgents/ai.openclaw.proxy.plist";
+  const legacyPath = join("/fake/home", "Library", "LaunchAgents", "ai.openclaw.proxy.plist");
   const calls = [];
   const unlinked = [];
   installAutoStart(baseInstallOpts({
@@ -15542,7 +16237,7 @@ test("installAutoStart(darwin, first install, legacy plist present): legacy IS m
 });
 
 test("installAutoStart(linux, reconfigureOnly, legacy service present): stop/disable/unlink never happen; daemon-reload runs exactly once (H1)", () => {
-  const legacyPath = "/fake/home/.config/systemd/user/openclaw-proxy.service";
+  const legacyPath = join("/fake/home", ".config", "systemd", "user", "openclaw-proxy.service");
   const calls = [];
   const unlinked = [];
   installAutoStart(baseInstallOpts({
@@ -15561,7 +16256,7 @@ test("installAutoStart(linux, reconfigureOnly, legacy service present): stop/dis
 });
 
 test("installAutoStart(linux, first install, legacy service present): stop/disable/unlink DO happen (positive-path control)", () => {
-  const legacyPath = "/fake/home/.config/systemd/user/openclaw-proxy.service";
+  const legacyPath = join("/fake/home", ".config", "systemd", "user", "openclaw-proxy.service");
   const calls = [];
   const unlinked = [];
   installAutoStart(baseInstallOpts({
@@ -15681,7 +16376,7 @@ test("G6: linux mergeSystemdEnv actually runs — a pre-existing operator env va
   // readFile(...) : null) is never exercised by any test above — closing G6 means exercising
   // it, not just asserting on mergeSystemdEnv in isolation (already covered at the unit level
   // around test-features.mjs:649-653; this is the WIRING, which was never proven).
-  const servicePath = "/fake/home/.config/systemd/user/ocp-proxy.service";
+  const servicePath = join("/fake/home", ".config", "systemd", "user", "ocp-proxy.service");
   const existingUnit = `[Unit]
 Description=OCP — Open Claude Proxy
 After=network.target
@@ -15713,7 +16408,7 @@ RestartSec=5
 // identical wiring gap on the platform this dev host actually runs under, so it's covered here
 // too rather than left as a known gap.
 test("G7: darwin mergePlistEnv actually runs — a pre-existing operator env var survives the rewrite", () => {
-  const plistPath = "/fake/home/Library/LaunchAgents/dev.ocp.proxy.plist";
+  const plistPath = join("/fake/home", "Library", "LaunchAgents", "dev.ocp.proxy.plist");
   const existingPlist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -16494,7 +17189,7 @@ test("#352: restart commands OK but the probe could not RUN must not headline `t
     `it must lead with what is actually known; got hint=${JSON.stringify(caught.hint)}`);
   assert.ok(/do NOT re-run it/.test(caught.hint) && /local environment fault/.test(caught.hint),
     `and must say why re-running is wrong here; got hint=${JSON.stringify(caught.hint)}`);
-  assert.ok(caught.hint.includes("scripts/upgrade.mjs --post-flight-only"),
+  assert.ok(caught.hint.includes(join("scripts", "upgrade.mjs") + " --post-flight-only"),
     `and must name an invocation that actually accepts the flag (#347 G1); got hint=${JSON.stringify(caught.hint)}`);
 });
 
@@ -18823,7 +19518,7 @@ test("resolveBinaryPath: existsSyncFn is called with the absolute path being che
   }
 }
 
-test("buildStartSh darwin: lsof cleanly matches -- already running, does not start a duplicate", () => {
+posixTest(WIN32_START_SH, "buildStartSh darwin: lsof cleanly matches -- already running, does not start a duplicate", () => {
   const r = _runStartShScenario({
     port: _startShTestPort,
     lsofScript: `echo "node 1 u 4u IPv4 0x0 0t0 TCP *:${_startShTestPort} (LISTEN)"; exit 0`,
@@ -18834,7 +19529,7 @@ test("buildStartSh darwin: lsof cleanly matches -- already running, does not sta
   assert.match(r.stdout, /already running/);
 });
 
-test("buildStartSh darwin: lsof + netstat both cleanly report nothing -- starts the server", () => {
+posixTest(WIN32_START_SH, "buildStartSh darwin: lsof + netstat both cleanly report nothing -- starts the server", () => {
   const r = _runStartShScenario({
     port: _startShTestPort,
     lsofScript: `exit 1`,
@@ -18845,7 +19540,7 @@ test("buildStartSh darwin: lsof + netstat both cleanly report nothing -- starts 
   assert.match(r.stdout, /claude-proxy started/);
 });
 
-test("buildStartSh darwin (headline fix): lsof ambiguous + netstat CONFIRMS a privilege-gap listener -- refuses to start a duplicate", () => {
+posixTest(WIN32_START_SH, "buildStartSh darwin (headline fix): lsof ambiguous + netstat CONFIRMS a privilege-gap listener -- refuses to start a duplicate", () => {
   const r = _runStartShScenario({
     port: _startShTestPort,
     lsofScript: `exit 1`, // exit 1, empty stdout -- lsof's own "nothing matched" signature,
@@ -18915,7 +19610,7 @@ test("buildStartSh darwin: lsof hard error (neither 0 nor 1, e.g. a malformed in
 // parser (netstatHasListenerOnPort), applied here to this file's bash-native equivalent.
 console.log("\nbuildStartSh darwin: netstat suffix-anchoring guards (review round 2, finding 6):");
 
-test("buildStartSh darwin: netstat parser rejects an adjacent port that merely CONTAINS the target port's digits as a substring", () => {
+posixTest(WIN32_START_SH, "buildStartSh darwin: netstat parser rejects an adjacent port that merely CONTAINS the target port's digits as a substring", () => {
   const decoyPort = `9${_startShTestPort}`; // e.g. our port 54321 -> decoy "954321": contains
                                              // "54321" as a raw substring, but does NOT end in
                                              // ".54321" (the character before it is "9", not ".")
@@ -18929,7 +19624,7 @@ test("buildStartSh darwin: netstat parser rejects an adjacent port that merely C
     `an adjacent port containing our port's digits must NOT be read as a match; stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("buildStartSh darwin: netstat parser rejects a non-LISTEN row on the exact target port", () => {
+posixTest(WIN32_START_SH, "buildStartSh darwin: netstat parser rejects a non-LISTEN row on the exact target port", () => {
   const r = _runStartShScenario({
     port: _startShTestPort,
     lsofScript: `exit 1`,
@@ -18940,7 +19635,7 @@ test("buildStartSh darwin: netstat parser rejects a non-LISTEN row on the exact 
     `a TIME_WAIT (non-LISTEN) row on our own port must not block the not-listening conclusion; stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("MONEY TEST (money A): restricted PATH + genuinely free port -- FIXED code starts the server via the absolute lsof/netstat paths", () => {
+posixTest(WIN32_START_SH, "MONEY TEST (money A): restricted PATH + genuinely free port -- FIXED code starts the server via the absolute lsof/netstat paths", () => {
   const r = _runStartShScenario({
     port: _startShTestPort,
     lsofScript: `exit 1`,
@@ -18950,7 +19645,7 @@ test("MONEY TEST (money A): restricted PATH + genuinely free port -- FIXED code 
   assert.equal(r.started, true, `expected the FIXED script to start; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("MONEY TEST (money B, the actual #246 regression): restricted PATH + a REAL listener -- pre-fix bare lsof cannot see it and starts a DUPLICATE; fixed absolute-path code correctly refuses", () => {
+posixTest(WIN32_START_SH, "MONEY TEST (money B, the actual #246 regression): restricted PATH + a REAL listener -- pre-fix bare lsof cannot see it and starts a DUPLICATE; fixed absolute-path code correctly refuses", () => {
   // Both runs use the IDENTICAL restricted $PATH (stubDir never on PATH, and -- per this
   // PR's own review round -- no real system directory reachable at all, see
   // _runStartShScenario's own header) and the IDENTICAL fake lsof/netstat behavior (both
@@ -18981,7 +19676,7 @@ test("MONEY TEST (money B, the actual #246 regression): restricted PATH + a REAL
     `fixed script must find the SAME listener via the absolute path and refuse to start a duplicate; stdout=${JSON.stringify(fixed.stdout)}`);
 });
 
-test("buildStartSh non-darwin: bare lsof resolves fine via PATH (unchanged pre-#246 behavior) -- lsof match means already running", () => {
+posixTest(WIN32_START_SH, "buildStartSh non-darwin: bare lsof resolves fine via PATH (unchanged pre-#246 behavior) -- lsof match means already running", () => {
   const r = _runStartShScenario({
     port: _startShTestPort,
     lsofScript: `echo "irrelevant -- never called on non-darwin"; exit 1`,
@@ -19216,7 +19911,7 @@ function _preFix246BindCheck({ port, lsofPath }) {
 
 console.log("\nclassifyBindCheck MONEY TEST -- real subprocess stderr preservation (issue #246, second half):");
 
-test("MONEY TEST: pre-fix command string swallows a real broken binary's stderr; buildBindCheckCommand's fixed command preserves it", () => {
+posixTest(WIN32_SH_LSOF, "MONEY TEST: pre-fix command string swallows a real broken binary's stderr; buildBindCheckCommand's fixed command preserves it", () => {
   const root = mkdtempSync(testJoin(tmpdir(), "bind-check-money-"));
   try {
     // A real, executable fake `lsof` that fails loudly on its OWN stderr -- proves this test
@@ -19343,7 +20038,7 @@ function _writeBindCheckLeakProbeScript(root, { lsofPath, port }) {
   return scriptPath;
 }
 
-test("classifyBindCheck (real subprocess, 'found' outcome): the real execFn default does NOT leak the underlying tool's stderr chatter to the caller's own stderr (MED-1 fix)", () => {
+posixTest(WIN32_SH_LSOF, "classifyBindCheck (real subprocess, 'found' outcome): the real execFn default does NOT leak the underlying tool's stderr chatter to the caller's own stderr (MED-1 fix)", () => {
   const root = mkdtempSync(testJoin(tmpdir(), "bind-check-leak-probe-found-"));
   try {
     const fakeLsofPath = testJoin(root, "fake-lsof");
@@ -19363,7 +20058,7 @@ test("classifyBindCheck (real subprocess, 'found' outcome): the real execFn defa
   }
 });
 
-test("classifyBindCheck (real subprocess, 'empty' outcome): the real execFn default does NOT leak the underlying tool's stderr chatter, and classification stays 'empty' (MED-1 fix)", () => {
+posixTest(WIN32_SH_LSOF, "classifyBindCheck (real subprocess, 'empty' outcome): the real execFn default does NOT leak the underlying tool's stderr chatter, and classification stays 'empty' (MED-1 fix)", () => {
   const root = mkdtempSync(testJoin(tmpdir(), "bind-check-leak-probe-empty-"));
   try {
     const fakeLsofPath = testJoin(root, "fake-lsof");
@@ -20417,7 +21112,7 @@ function mk190ArgvProbe() {
   return { paneArgv, cleanup };
 }
 
-test("buildTuiCmd OCP_TUI_TOOLS: unset or blank keeps today's argv, a value adds --tools once (#190)", () => {
+posixTest(WIN32_TUI_SH, "buildTuiCmd OCP_TUI_TOOLS: unset or blank keeps today's argv, a value adds --tools once (#190)", () => {
   const { paneArgv, cleanup } = mk190ArgvProbe();
   try {
     // unset => today's behaviour: no --tools at all, MCP wall intact.
@@ -20452,7 +21147,7 @@ test("buildTuiCmd OCP_TUI_TOOLS: unset or blank keeps today's argv, a value adds
   }
 });
 
-test("buildTuiCmd OCP_TUI_TOOLS: a value containing SPACES stays ONE argv element, not word-split (#190)", () => {
+posixTest(WIN32_TUI_SH, "buildTuiCmd OCP_TUI_TOOLS: a value containing SPACES stays ONE argv element, not word-split (#190)", () => {
   const { paneArgv, cleanup } = mk190ArgvProbe();
   try {
     // The contract is that whatever the operator sets reaches claude UNMODIFIED as one argument,
@@ -20468,7 +21163,7 @@ test("buildTuiCmd OCP_TUI_TOOLS: a value containing SPACES stays ONE argv elemen
   }
 });
 
-test("buildTuiCmd OCP_TUI_TOOLS: a scoped/globby value cannot break the shell string (#190)", () => {
+posixTest(WIN32_TUI_SH, "buildTuiCmd OCP_TUI_TOOLS: a scoped/globby value cannot break the shell string (#190)", () => {
   const { paneArgv, cleanup } = mk190ArgvProbe();
   try {
     // Scoped specifiers carry ( ) * ~ — unquoted those are a shell SYNTAX ERROR (caught by
@@ -20484,7 +21179,7 @@ test("buildTuiCmd OCP_TUI_TOOLS: a scoped/globby value cannot break the shell st
   }
 });
 
-test("buildTuiCmd OCP_TUI_TOOLS is scoped to the default surface — ignored under OCP_TUI_FULL_TOOLS (#190)", () => {
+posixTest(WIN32_TUI_SH, "buildTuiCmd OCP_TUI_TOOLS is scoped to the default surface — ignored under OCP_TUI_FULL_TOOLS (#190)", () => {
   const { paneArgv, cleanup } = mk190ArgvProbe();
   try {
     // The full-tools surface is governed by CLAUDE_ALLOWED_TOOLS. The branch-liveness assertion
@@ -22306,8 +23001,12 @@ console.log("\nmodels.json SPOT aliases (issue #112):");
 const _spotDir = spotDirname(spotFileURLToPath(import.meta.url));
 const _spotModels = JSON.parse(spotReadFileSync(spotJoin(_spotDir, "models.json"), "utf8"));
 
-test("models.json aliases.haiku === 'claude-haiku-4-5-20251001' (usage-probe SPOT)", () => {
-  assert.equal(_spotModels.aliases.haiku, "claude-haiku-4-5-20251001");
+// aliases.haiku now points to claude-haiku-5-5 for client completions; fetchUsageFromApi()
+// uses internal constant USAGE_PROBE_MODEL = 'claude-haiku-4-5-20251001' (decoupled from this
+// alias — see server.mjs) because bare max_tokens:1 usage probes against haiku-5-5 return 429
+// without rate-limit headers.
+test("models.json aliases.haiku === 'claude-haiku-5-5' (haiku-alias SPOT)", () => {
+  assert.equal(_spotModels.aliases.haiku, "claude-haiku-5-5");
 });
 
 test("models.json aliases.sonnet === 'claude-sonnet-5-5' (default-request-model SPOT)", () => {
@@ -22327,12 +23026,33 @@ test("models.json aliases.opus === 'claude-opus-5-5' (opus-alias SPOT)", () => {
 // nothing else checks alias *targets*. This is the guard with teeth.
 const _spotModelIds = new Set(_spotModels.models.map(m => m.id));
 
-test("models.json: claude-sonnet-5 is present in models[] (the entry this PR adds)", () => {
-  assert.ok(_spotModelIds.has("claude-sonnet-5"), "claude-sonnet-5 must exist as a models[].id");
-});
-
-test("models.json: claude-opus-5 is present in models[] (the entry this PR adds)", () => {
-  assert.ok(_spotModelIds.has("claude-opus-5"), "claude-opus-5 must exist as a models[].id");
+test("models.json: exposes only the 4 latest models (one per family) and maps retired IDs via legacyAliases", () => {
+  assert.deepEqual(_spotModels.models.map(m => m.id), [
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+  ]);
+  const expectedLegacy = {
+    "claude-fable-5-1": "claude-fable-5-2",
+    "claude-fable-5": "claude-fable-5-2",
+    "claude-opus-5": "claude-opus-5-5",
+    "claude-opus-4-8": "claude-opus-5-5",
+    "claude-opus-4-7": "claude-opus-5-5",
+    "claude-opus-4-6": "claude-opus-5-5",
+    "claude-opus-4-5": "claude-opus-5-5",
+    "claude-opus-4": "claude-opus-5-5",
+    "claude-sonnet-5": "claude-sonnet-5-5",
+    "claude-sonnet-4-6": "claude-sonnet-5-5",
+    "claude-sonnet-4-5": "claude-sonnet-5-5",
+    "claude-haiku-4-5-20251001": "claude-haiku-5-5",
+    "claude-haiku-4": "claude-haiku-5-5",
+    "claude-haiku-4-5": "claude-haiku-5-5",
+  };
+  for (const [legacyId, target] of Object.entries(expectedLegacy)) {
+    assert.equal(_spotModels.legacyAliases[legacyId], target,
+      `retired model ${legacyId} must remain resolvable via legacyAliases -> ${target}`);
+  }
 });
 
 // ADR 0011 removed the coupling this slot used to guard. Until #213 the budget was GLOBAL
@@ -22388,11 +23108,10 @@ test("models.json: every contextWindow is a positive integer (shape guard; the c
 //      below plus claude-fable-5, claude-fable-5-1, claude-mythos-5 and claude-mythos-5-1, none of which
 //      OCP exposes. (Review of that change proposed "7" by inference; the binary says 9.)
 const _spotRegistryContextWindow = {
+  "claude-fable-5-2": 1000000, // CLI 2.1.323 registry: context:{window:1e6}
+  "claude-haiku-5-5": 1000000, // CLI 2.1.323 registry: context:{window:1e6}
   "claude-sonnet-5-5": 1000000, // CLI 2.1.284 registry: context:{window:1e6}
   "claude-opus-5-5": 1000000,   // CLI 2.1.280 registry: context:{window:1e6}
-  "claude-opus-5": 1000000, "claude-opus-4-8": 1000000, "claude-opus-4-7": 1000000,
-  "claude-opus-4-6": 200000, "claude-sonnet-5": 1000000, "claude-sonnet-4-6": 200000,
-  "claude-haiku-4-5-20251001": 200000,      // registry id: claude-haiku-4-5
 };
 
 test("models.json: contextWindow equals the CLI registry exactly, for every model (#213)", () => {
@@ -22465,17 +23184,12 @@ test("models.json: every aliases value resolves to a real models[].id (referenti
 // -> 633 passed, 0 failed (the wrong-repro trap — renaming without adding the new id anywhere
 // fails the FORWARD check instead and masks this gap entirely; see #222 for both repros).
 const _spotRegistryMaxTokens = {
-  // claude-sonnet-5-5: CLI 2.1.284 registry, max_output_tokens:{default:128000,upper:128000} -- NOT the
-  // sibling claude-sonnet-5's 64000 (same trap as claude-opus-5-5 below).
+  // CLI 2.1.323 registry: claude-fable-5-2 and claude-haiku-5-5 both {default:128000,upper:128000}.
+  "claude-fable-5-2": 128000, "claude-haiku-5-5": 128000,
+  // claude-sonnet-5-5: CLI 2.1.284 registry, max_output_tokens:{default:128000,upper:128000}.
   "claude-sonnet-5-5": 128000,
-  // claude-opus-5-5 is read from the CLI 2.1.280 registry, NOT 2.1.220 like the rows below -- the model
-  // did not exist then. Record: max_output_tokens:{default:128000,upper:128000}. Note it is NOT the
-  // sibling claude-opus-5 value (default:64000,upper:128000): copying the neighbour row, which is what
-  // the first draft of this change did, would have under-advertised it by half and this test caught it.
+  // claude-opus-5-5: CLI 2.1.280 registry, max_output_tokens:{default:128000,upper:128000}.
   "claude-opus-5-5": 128000,
-  "claude-opus-5": 64000, "claude-opus-4-8": 64000, "claude-opus-4-7": 64000, "claude-opus-4-6": 64000,
-  "claude-sonnet-5": 64000, "claude-sonnet-4-6": 32000,
-  "claude-haiku-4-5-20251001": 32000,       // registry id: claude-haiku-4-5
 };
 test("models.json: every maxTokens equals the CLI registry's max_output_tokens.default (#195)", () => {
   for (const m of _spotModels.models) {
@@ -23061,7 +23775,7 @@ async function runAsyncTests() {
   await testAsync("#500 'exit' without 'close' does NOT cancel the escalation (the #474 stuck-pipe shape)", async () => {
     // The parent has been reaped while a grandchild still holds the stdout pipe: 'exit' has
     // fired, 'close' has not. This is precisely the case #474 exists for, so clearing on 'exit'
-    // — what the disconnect site (#111) does, and the obvious thing to copy — would cancel the
+    // — what the disconnect site (#111) did until #551, and the obvious thing to copy — would cancel the
     // one kill that matters.
     const proc = _esc(); const sigs = [];
     _occupied(proc, (_p, sig) => sigs.push(sig), 30);
@@ -23077,7 +23791,7 @@ async function runAsyncTests() {
     clearTimeout(timer);
   });
 
-  await testAsync("#500 the production binding uses the real group check, not an injected one", async () => {
+  await posixTestAsync(WIN32_NO_PGROUP, "#500 the production binding uses the real group check, not an injected one", async () => {
     // Pins the DEFAULT wiring: scheduleKillEscalation must be makeKillEscalation()'s product with
     // defaultGroupEmpty bound. pid 424242 is not a live pgid here, so the real check reports empty
     // and the helper declines to arm — which an injected always-occupied stub would not do.
@@ -23947,7 +24661,7 @@ test("a PRODUCTION process (no NODE_ENV) must IGNORE OCP_DIR_OVERRIDE", () => {
     // it anyway is the claim we actually want to make.
     const probe = `import { getDb, getDbPath, closeDb } from ${JSON.stringify(keysUrl)};
 getDb(); process.stdout.write(process.env.OCP_DIR_OVERRIDE + "\\n" + getDbPath()); closeDb();`;
-    const env = { ...process.env, HOME: home, OCP_DIR_OVERRIDE: evil };
+    const env = { ...process.env, HOME: home, USERPROFILE: home, OCP_DIR_OVERRIDE: evil };
     delete env.NODE_ENV;                       // a production server has no NODE_ENV
     const [seen, opened] = execFileSync(process.execPath, ["--input-type=module", "-e", probe],
       { env, encoding: "utf8" }).trim().split("\n");
@@ -24250,18 +24964,24 @@ const _ocKnownRegistryExtras = {
   "claude-opus-4-0": 32000,
   "claude-opus-4-1": 32000,
   "claude-opus-4-5": 32000,
+  "claude-opus-4-6": 64000,
+  "claude-sonnet-4-6": 32000,
+  "claude-haiku-4": 32000,
+  "claude-haiku-4-5-20251001": 32000,
 };
 
 // Resolve the registry ground truth for an id ocp-connect might classify: directly (a
-// models.json id), via models.json's legacyAliases/aliases (e.g. the hardcoded fallback's bare
-// "claude-haiku-4" -> "claude-haiku-4-5-20251001"), or via the manually-pinned extras above.
+// models.json id), via the pinned extras above (true CLI cap for legacy ids remapped to
+// higher-cap successors), or via models.json's legacyAliases/aliases. Checking extras BEFORE
+// legacyAliases ensures the legacy fallback test still validates against the legacy id's own
+// registry cap (64000/32000) instead of its remapped successor (128000).
 function _ocRegistryTruth(id) {
   if (id in _spotRegistryMaxTokens) return _spotRegistryMaxTokens[id];
+  if (id in _ocKnownRegistryExtras) return _ocKnownRegistryExtras[id];
   const viaLegacy = (_spotModels.legacyAliases || {})[id];
   if (viaLegacy && viaLegacy in _spotRegistryMaxTokens) return _spotRegistryMaxTokens[viaLegacy];
   const viaAlias = (_spotModels.aliases || {})[id];
   if (viaAlias && viaAlias in _spotRegistryMaxTokens) return _spotRegistryMaxTokens[viaAlias];
-  if (id in _ocKnownRegistryExtras) return _ocKnownRegistryExtras[id];
   return undefined;
 }
 
@@ -24342,6 +25062,11 @@ const _OC_EXPECTED_MODEL_META_TABLE = {
   "claude-opus": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 200000 },
   "claude-sonnet": { name: "Claude Sonnet (OCP)", reasoning: true, maxTokens: 32000, contextWindow: 200000 },
   "claude-haiku": { name: "Claude Haiku (OCP)", reasoning: false, maxTokens: 32000, contextWindow: 200000 },
+  "claude-fable-5-1": { name: "Claude Fable (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 1000000 },
+  "claude-fable-5-2": { name: "Claude Fable (OCP)", reasoning: true, maxTokens: 128000, contextWindow: 1000000 },
+  "claude-haiku-5-5": { name: "Claude Haiku (OCP)", reasoning: true, maxTokens: 128000, contextWindow: 1000000 },
+  "claude-fable-5": { name: "Claude Fable (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 1000000 },
+  "claude-opus-4-5": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 32000, contextWindow: 200000 },
   "claude-opus-5-5": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 128000, contextWindow: 1000000 },
   "claude-opus-5": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 1000000 },
   "claude-opus-4-8": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 1000000 },
@@ -26000,7 +26725,7 @@ function _ocpSurfaceChecks(checks) {
   );
 }
 
-test("ocp cmd_update's real doctor-check-surfacing block: WARN is surfaced (pre-existing #214 behavior, preserved)", () => {
+posixTest(WIN32_BASH_OCP, "ocp cmd_update's real doctor-check-surfacing block: WARN is surfaced (pre-existing #214 behavior, preserved)", () => {
   const out = _ocpSurfaceChecks([{ level: "WARN", message: "tree at X, service serving Y — restarting" }]);
   assert.ok(out.includes("tree at X, service serving Y — restarting"));
   assert.ok(out.startsWith("⚠"));
@@ -26021,7 +26746,7 @@ test("ocp cmd_update's real doctor-check-surfacing block: PASS/FAIL are still NO
   assert.equal(out, "", "PASS/FAIL checks must not be echoed by this block — the case-statement dispatch right after already handles FAIL/kind; this block is only for WARN/INFO context lines");
 });
 
-test("ocp cmd_update's real doctor-check-surfacing block: WARN and INFO both print together, in checks order, skipping PASS in between", () => {
+posixTest(WIN32_BASH_OCP, "ocp cmd_update's real doctor-check-surfacing block: WARN and INFO both print together, in checks order, skipping PASS in between", () => {
   const out = _ocpSurfaceChecks([
     { level: "WARN", message: "warn one" },
     { level: "PASS", message: "pass one" },
@@ -27513,7 +28238,7 @@ test("#254: injected runner — default expectedWorkingTree derives from THIS RU
   // match — not a spurious mismatch warning, which is what the old homedir()-based default would
   // produce in this sandboxed test environment (whose real $HOME is essentially never this repo's
   // checkout path).
-  const thisRepoRoot = realpathSync(_ltF2P(new URL(".", import.meta.url)).replace(/\/$/, ""));
+  const thisRepoRoot = realpathSync(_ltF2P(new URL(".", import.meta.url)).replace(/[\\/]$/, ""));
   const run = makeFakeRun({
     "ss -lptn": `LISTEN 0 511 0.0.0.0:3456 0.0.0.0:* users:(("node",pid=900003,fd=19))`,
     "cat /proc/900003/cgroup": "0::/system.slice/ocp.service\n",
@@ -27549,7 +28274,7 @@ test("#348: runFullUpgrade's git/npm/setup target is THIS installation, never $H
   // realpath (it hands back exactly what it resolved, which is what lands in the command
   // strings), while #254's expectedWorkingTree comparison does — so the /proc cwd fixture must
   // be the realpath'd form or the restart-resolve step reports a spurious mismatch.
-  const rawRoot = _ltF2P(new URL(".", import.meta.url)).replace(/\/$/, "");
+  const rawRoot = _ltF2P(new URL(".", import.meta.url)).replace(/[\\/]$/, "");
   const thisRepoRoot = realpathSync(rawRoot);
   const run = makeFakeRun({
     "ss -lptn": `LISTEN 0 511 0.0.0.0:3456 0.0.0.0:* users:(("node",pid=900004,fd=19))`,
@@ -27591,7 +28316,7 @@ test("#348: runRollback's checkout/npm target is THIS installation too, never $H
   // test and no mutation entry, so nothing held it in place. Same shape as the sibling above —
   // rollback git-checks-out and npm-installs into ocpDir, so a wrong answer here mutates the
   // wrong tree.
-  const rawRoot = _ltF2P(new URL(".", import.meta.url)).replace(/\/$/, "");
+  const rawRoot = _ltF2P(new URL(".", import.meta.url)).replace(/[\\/]$/, "");
   const result = await runUpgrade({
     rollback: true, yes: true, mockExec: true, mockPlatform: "darwin",
     mockSnapshots: [{ name: "upgrade-snapshot-2026-08-01T10:00:00Z", path: "/tmp/snap-348" }],
@@ -28712,7 +29437,7 @@ function _bwCalled(log, prefix) {
 // args[0]="update" drives this through ocp's REAL top-level dispatch (`case "$subcmd" in ...
 // update) cmd_update "$@" ;;`), not a direct call to cmd_update — see the driver-assembly
 // comment in _bwHarnessRun for why that distinction is load-bearing (MEDIUM-1 finding).
-test("#235: cmd_update kind=update --dry-run does NOT pull or restart (the money test)", () => {
+posixTest(WIN32_BASH_OCP, "#235: cmd_update kind=update --dry-run does NOT pull or restart (the money test)", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update", "--dry-run"] });
   assert.equal(r.status, 0, `expected a clean exit, got status=${r.status} stderr=${r.stderr}`);
   assert.ok(!_bwCalled(r.log, "FAKE-GIT-CALL"), `git must NOT run under --dry-run; log=${JSON.stringify(r.log)}`);
@@ -28720,14 +29445,14 @@ test("#235: cmd_update kind=update --dry-run does NOT pull or restart (the money
   assert.ok(r.stdout.includes("[dry-run]"), `expected a [dry-run] preview line in stdout, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#235: cmd_update kind=update --dry-run still honors dry-run when --dry-run is NOT the first flag ('\"$@\"', not just $1)", () => {
+posixTest(WIN32_BASH_OCP, "#235: cmd_update kind=update --dry-run still honors dry-run when --dry-run is NOT the first flag ('\"$@\"', not just $1)", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update", "--yes", "--dry-run"] });
   assert.ok(!_bwCalled(r.log, "FAKE-GIT-CALL"), `git must NOT run; log=${JSON.stringify(r.log)}`);
   assert.ok(!_bwCalled(r.log, "FAKE-CMD-RESTART-CALLED"), `cmd_restart must NOT run; log=${JSON.stringify(r.log)}`);
   assert.ok(r.stdout.includes("[dry-run]"), `expected a [dry-run] line, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#235 control: cmd_update kind=update with NO --dry-run DOES pull and restart (proves the money test above can fail)", () => {
+posixTest(WIN32_BASH_OCP, "#235 control: cmd_update kind=update with NO --dry-run DOES pull and restart (proves the money test above can fail)", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update"] });
   assert.equal(r.status, 0, `expected a clean exit, got status=${r.status} stderr=${r.stderr}`);
   assert.ok(_bwCalled(r.log, "FAKE-GIT-CALL pull origin main --ff-only"), `git pull must run; log=${JSON.stringify(r.log)}`);
@@ -28748,14 +29473,14 @@ test("#235 acceptance (independent-review MEDIUM-1): this money test runs throug
 });
 
 // ── Sibling non-regression: the "restart" kind's pre-existing --dry-run guard (PR #217) ──────
-test("non-regression: cmd_update kind=restart --dry-run still does not restart (pre-existing #217 guard, unaffected by #235's fix)", () => {
+posixTest(WIN32_BASH_OCP, "non-regression: cmd_update kind=restart --dry-run still does not restart (pre-existing #217 guard, unaffected by #235's fix)", () => {
   const r = _bwHarnessRun({ kind: "restart", args: ["update", "--dry-run"] });
   assert.ok(!_bwCalled(r.log, "FAKE-GIT-CALL"), `git must NOT run; log=${JSON.stringify(r.log)}`);
   assert.ok(!_bwCalled(r.log, "FAKE-CMD-RESTART-CALLED"), `cmd_restart must NOT run; log=${JSON.stringify(r.log)}`);
   assert.ok(r.stdout.includes("[dry-run]"), `expected a [dry-run] line, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("non-regression control: cmd_update kind=restart with NO --dry-run DOES restart + post-flight verify", () => {
+posixTest(WIN32_BASH_OCP, "non-regression control: cmd_update kind=restart with NO --dry-run DOES restart + post-flight verify", () => {
   const r = _bwHarnessRun({ kind: "restart", args: ["update"] });
   assert.ok(!_bwCalled(r.log, "FAKE-GIT-CALL"), `restart kind must never touch git; log=${JSON.stringify(r.log)}`);
   assert.ok(_bwCalled(r.log, "FAKE-CMD-RESTART-CALLED"), `cmd_restart must run; log=${JSON.stringify(r.log)}`);
@@ -28765,7 +29490,7 @@ test("non-regression control: cmd_update kind=restart with NO --dry-run DOES res
 
 // ── #260: --target REFUSES (not silent-drop) on noop/restart, driven through ocp's REAL outer
 // dispatch (not a direct function call) — same rigor as #235's own acceptance test above.
-test("#260 (the money test): cmd_update kind=noop --target vX.Y.Z REFUSES -- non-zero exit, no mutation, names what was asked", () => {
+posixTest(WIN32_BASH_OCP, "#260 (the money test): cmd_update kind=noop --target vX.Y.Z REFUSES -- non-zero exit, no mutation, names what was asked", () => {
   const r = _bwHarnessRun({ kind: "noop", args: ["update", "--target", "v9.9.9"] });
   assert.notEqual(r.status, 0, `expected a non-zero exit; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
   assert.match(r.stderr, /--target v9\.9\.9/, `refusal must name what was asked; stderr=${JSON.stringify(r.stderr)}`);
@@ -28774,19 +29499,19 @@ test("#260 (the money test): cmd_update kind=noop --target vX.Y.Z REFUSES -- non
     `must NOT print the silent-success noop message; stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#260: cmd_update kind=noop --target=vX.Y.Z (equals form, LOW-6 shape) ALSO refuses", () => {
+posixTest(WIN32_BASH_OCP, "#260: cmd_update kind=noop --target=vX.Y.Z (equals form, LOW-6 shape) ALSO refuses", () => {
   const r = _bwHarnessRun({ kind: "noop", args: ["update", "--target=v9.9.9"] });
   assert.notEqual(r.status, 0, `expected a non-zero exit; stdout=${JSON.stringify(r.stdout)}`);
   assert.match(r.stderr, /--target v9\.9\.9/, `stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#260 control: cmd_update kind=noop WITHOUT --target still succeeds cleanly (proves the money test above can fail)", () => {
+posixTest(WIN32_BASH_OCP, "#260 control: cmd_update kind=noop WITHOUT --target still succeeds cleanly (proves the money test above can fail)", () => {
   const r = _bwHarnessRun({ kind: "noop", args: ["update"] });
   assert.equal(r.status, 0, `expected a clean exit; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
   assert.ok(r.stdout.includes("Already at latest. Nothing to do."), `stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#260 (the money test): cmd_update kind=restart --target vX.Y.Z REFUSES BEFORE cmd_restart ever runs -- no partial mutation", () => {
+posixTest(WIN32_BASH_OCP, "#260 (the money test): cmd_update kind=restart --target vX.Y.Z REFUSES BEFORE cmd_restart ever runs -- no partial mutation", () => {
   const r = _bwHarnessRun({ kind: "restart", args: ["update", "--target", "v9.9.9"] });
   assert.notEqual(r.status, 0, `expected a non-zero exit; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
   assert.match(r.stderr, /--target v9\.9\.9/, `stderr=${JSON.stringify(r.stderr)}`);
@@ -28797,7 +29522,7 @@ test("#260 (the money test): cmd_update kind=restart --target vX.Y.Z REFUSES BEF
     `post-flight must never run either; log=${JSON.stringify(r.log)}`);
 });
 
-test("#260 control: cmd_update kind=restart WITHOUT --target still restarts + post-flight verifies (proves the money test above can fail)", () => {
+posixTest(WIN32_BASH_OCP, "#260 control: cmd_update kind=restart WITHOUT --target still restarts + post-flight verifies (proves the money test above can fail)", () => {
   const r = _bwHarnessRun({ kind: "restart", args: ["update"] });
   assert.equal(r.status, 0, `expected a clean exit; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
   assert.ok(_bwCalled(r.log, "FAKE-CMD-RESTART-CALLED"), `log=${JSON.stringify(r.log)}`);
@@ -28808,7 +29533,7 @@ test("#260 acceptance: the refusal survives ocp's REAL outer dispatch (not a dir
   assert.notEqual(r.status, 0, `--target must survive the real outer dispatch and still refuse; stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#260 non-regression: the light path's OWN --target WARNING (issue #241/#255) is UNCHANGED -- still a warning, still exit 0, not a refusal", () => {
+posixTest(WIN32_BASH_OCP, "#260 non-regression: the light path's OWN --target WARNING (issue #241/#255) is UNCHANGED -- still a warning, still exit 0, not a refusal", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update", "--target", "v9.9.9"] });
   assert.equal(r.status, 0, `light path must remain a WARN, not a refusal -- deliberately out of #260's own scope; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
   assert.match(r.stderr, /is not honored on the light\/patch-bump path/, `stderr=${JSON.stringify(r.stderr)}`);
@@ -28820,7 +29545,7 @@ test("#260 non-regression: the light path's OWN --target WARNING (issue #241/#25
 // checkout-capable NOR pin-honoring. Following the original wording would have sent the user
 // to the ONE path guaranteed to silently ignore the pin they were just refused for asking.
 // Fixed to name only the full (cross-minor) path and to point at --rollback for a downgrade.
-test("#260 review fix: cmd_update's noop refusal names ONLY the full upgrade path -- never implies the light path can honor a pin", () => {
+posixTest(WIN32_BASH_OCP, "#260 review fix: cmd_update's noop refusal names ONLY the full upgrade path -- never implies the light path can honor a pin", () => {
   const r = _bwHarnessRun({ kind: "noop", args: ["update", "--target", "v9.9.9"] });
   assert.notEqual(r.status, 0, `stdout=${JSON.stringify(r.stdout)}`);
   assert.match(r.stderr, /full upgrade path/, `stderr=${JSON.stringify(r.stderr)}`);
@@ -28835,14 +29560,14 @@ test("#260 review fix: cmd_update's noop refusal names ONLY the full upgrade pat
 // was accepted and dropped with zero signal, same as noop/restart/fresh_install were before
 // #260's own fix. A warning (not a refusal -- there is nothing to refuse; --check never mutates
 // anything either way) is enough here.
-test("#260/#272 review round 2: cmd_update --check --target warns (read-only, so a warning suffices, not a refusal)", () => {
+posixTest(WIN32_BASH_OCP, "#260/#272 review round 2: cmd_update --check --target warns (read-only, so a warning suffices, not a refusal)", () => {
   const r = _bwHarnessRun({ kind: "noop", args: ["update", "--check", "--target", "v9.9.9"] });
   assert.equal(r.status, 0, `--check must remain read-only/exit 0 regardless; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
   assert.match(r.stderr, /--target v9\.9\.9 has no effect on --check/, `stderr=${JSON.stringify(r.stderr)}`);
   assert.match(r.stdout, /OCP Update Check/, `--check's own report must still print; stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#260/#272 review round 2 control: cmd_update --check WITHOUT --target prints no warning (proves the test above is target-specific)", () => {
+posixTest(WIN32_BASH_OCP, "#260/#272 review round 2 control: cmd_update --check WITHOUT --target prints no warning (proves the test above is target-specific)", () => {
   const r = _bwHarnessRun({ kind: "noop", args: ["update", "--check"] });
   assert.equal(r.status, 0, `stdout=${JSON.stringify(r.stdout)}`);
   assert.ok(!/has no effect on --check/.test(r.stderr), `stderr=${JSON.stringify(r.stderr)}`);
@@ -28850,7 +29575,7 @@ test("#260/#272 review round 2 control: cmd_update --check WITHOUT --target prin
 });
 
 // ── #236: the WARN/INFO block must not kill cmd_update when python3 is absent ────────────────
-test("#236: cmd_update survives an absent python3 — no silent 127 death before the kind dispatch even runs", () => {
+posixTest(WIN32_BASH_OCP, "#236: cmd_update survives an absent python3 — no silent 127 death before the kind dispatch even runs", () => {
   const r = _bwHarnessRun({ kind: "noop", args: ["update"], pythonAbsent: true });
   // Before the fix: bash's own command-not-found for the WARN/INFO block's python3 is exit 127,
   // with NOTHING printed yet (the case "$kind" in dispatch below it — the ONLY place this
@@ -28865,7 +29590,7 @@ test("#236: cmd_update survives an absent python3 — no silent 127 death before
   assert.ok(r.stdout.length > 0, `expected SOME output even in degraded mode, got empty stdout (log=${JSON.stringify(r.log)})`);
 });
 
-test("#236 control: cmd_update with python3 PRESENT reaches the kind dispatch and prints WARN/INFO lines", () => {
+posixTest(WIN32_BASH_OCP, "#236 control: cmd_update with python3 PRESENT reaches the kind dispatch and prints WARN/INFO lines", () => {
   const r = _bwHarnessRun({
     kind: "noop",
     args: ["update"],
@@ -28901,7 +29626,7 @@ test("#236 control: cmd_update with python3 PRESENT reaches the kind dispatch an
 // exercising `json.loads` raising a `JSONDecodeError`.
 console.log("\nocp display commands survive an absent/broken python3 formatter (#242):");
 
-test("#242 cmd_usage --by-key: absent python3 shows the raw usage-by-key JSON instead of dying silently", () => {
+posixTest(WIN32_BASH_OCP, "#242 cmd_usage --by-key: absent python3 shows the raw usage-by-key JSON instead of dying silently", () => {
   const r = _bwHarnessRun({
     args: ["usage", "--by-key"], pythonAbsent: true, adminKey: "test-admin-key-marker",
     curlResponses: [{ match: "/api/usage", body: JSON.stringify({ byKey: [{ key_name: "laptop-marker", requests: 10, successes: 9, errors: 1, avg_elapsed_ms: 2500, last_request: "2026-08-01T00:00:00Z" }] }) }],
@@ -28911,7 +29636,7 @@ test("#242 cmd_usage --by-key: absent python3 shows the raw usage-by-key JSON in
   assert.ok(r.stdout.includes("laptop-marker"), `expected the raw byKey JSON (still containing the real data) on stdout, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 control: cmd_usage --by-key with python3 PRESENT still prints the formatted table (unaffected by the fix)", () => {
+posixTest(WIN32_BASH_OCP, "#242 control: cmd_usage --by-key with python3 PRESENT still prints the formatted table (unaffected by the fix)", () => {
   const r = _bwHarnessRun({
     args: ["usage", "--by-key"], adminKey: "test-admin-key-marker",
     curlResponses: [{ match: "/api/usage", body: JSON.stringify({ byKey: [{ key_name: "laptop-marker", requests: 10, successes: 9, errors: 1, avg_elapsed_ms: 2500, last_request: "2026-08-01T00:00:00Z" }] }) }],
@@ -28922,7 +29647,7 @@ test("#242 control: cmd_usage --by-key with python3 PRESENT still prints the for
   assert.ok(!r.stderr.includes("python3 is unavailable"), `must not print the degraded-mode warning on the happy path; stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#242 cmd_usage (main): absent python3 shows the raw plan JSON instead of dying silently", () => {
+posixTest(WIN32_BASH_OCP, "#242 cmd_usage (main): absent python3 shows the raw plan JSON instead of dying silently", () => {
   const body = JSON.stringify({
     plan: {
       currentSession: { percent: "12%", resetsIn: "3h", resetsAtHuman: "3:00 PM" },
@@ -28938,7 +29663,7 @@ test("#242 cmd_usage (main): absent python3 shows the raw plan JSON instead of d
   assert.ok(r.stdout.includes("allowed"), `expected the raw plan JSON on stdout, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 control: cmd_usage (main) with python3 PRESENT still prints the formatted panel", () => {
+posixTest(WIN32_BASH_OCP, "#242 control: cmd_usage (main) with python3 PRESENT still prints the formatted panel", () => {
   const body = JSON.stringify({
     plan: {
       currentSession: { percent: "12%", resetsIn: "3h", resetsAtHuman: "3:00 PM" },
@@ -28954,7 +29679,7 @@ test("#242 control: cmd_usage (main) with python3 PRESENT still prints the forma
   assert.ok(r.stdout.includes("Proxy: up 5h"), `expected the formatted proxy line, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 cmd_logs: absent python3 shows the raw log-entries JSON instead of dying silently", () => {
+posixTest(WIN32_BASH_OCP, "#242 cmd_logs: absent python3 shows the raw log-entries JSON instead of dying silently", () => {
   const body = JSON.stringify({ entries: [{ raw: "2026-08-01 00:00:00 ERROR test-log-entry-marker" }], level: "error" });
   const r = _bwHarnessRun({ args: ["logs"], pythonAbsent: true, curlResponses: [{ match: "/logs?n=20&level=error", body }] });
   assert.ok(!(r.status === 127 && r.stdout === ""), `must not reproduce #236's silent-127 signature; status=${r.status} stdout=${JSON.stringify(r.stdout)}`);
@@ -28962,14 +29687,14 @@ test("#242 cmd_logs: absent python3 shows the raw log-entries JSON instead of dy
   assert.ok(r.stdout.includes("test-log-entry-marker"), `expected the raw entries JSON on stdout, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 control: cmd_logs with python3 PRESENT still prints the formatted log line", () => {
+posixTest(WIN32_BASH_OCP, "#242 control: cmd_logs with python3 PRESENT still prints the formatted log line", () => {
   const body = JSON.stringify({ entries: [{ raw: "2026-08-01 00:00:00 ERROR test-log-entry-marker" }], level: "error" });
   const r = _bwHarnessRun({ args: ["logs"], curlResponses: [{ match: "/logs?n=20&level=error", body }] });
   assert.equal(r.status, 0, `expected a clean exit, got status=${r.status} stderr=${r.stderr}`);
   assert.ok(r.stdout.includes("test-log-entry-marker"), `expected the formatted log line, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 cmd_models: absent python3 shows the raw models JSON instead of dying silently", () => {
+posixTest(WIN32_BASH_OCP, "#242 cmd_models: absent python3 shows the raw models JSON instead of dying silently", () => {
   const body = JSON.stringify({ data: [{ id: "claude-sonnet-5-marker" }] });
   const r = _bwHarnessRun({ args: ["models"], pythonAbsent: true, curlResponses: [{ match: "/v1/models", body }] });
   assert.ok(!(r.status === 127 && r.stdout === ""), `must not reproduce #236's silent-127 signature; status=${r.status} stdout=${JSON.stringify(r.stdout)}`);
@@ -28977,7 +29702,7 @@ test("#242 cmd_models: absent python3 shows the raw models JSON instead of dying
   assert.ok(r.stdout.includes("claude-sonnet-5-marker"), `expected the raw models JSON on stdout, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 control: cmd_models with python3 PRESENT still prints the formatted list", () => {
+posixTest(WIN32_BASH_OCP, "#242 control: cmd_models with python3 PRESENT still prints the formatted list", () => {
   const body = JSON.stringify({ data: [{ id: "claude-sonnet-5-marker" }] });
   const r = _bwHarnessRun({ args: ["models"], curlResponses: [{ match: "/v1/models", body }] });
   assert.equal(r.status, 0, `expected a clean exit, got status=${r.status} stderr=${r.stderr}`);
@@ -28989,7 +29714,7 @@ test("#242 control: cmd_models with python3 PRESENT still prints the formatted l
 // PIPELINE's exit status rather than on "is python3 on PATH", a property every display command
 // shares. Re-hosted onto `ocp models` instead of deleted, because deleting it would have
 // retired the only coverage of that distinction.
-test("#242 cmd_models: python3 PRESENT but the response is malformed JSON — the fallback fires for a REAL crash, not just a missing binary", () => {
+posixTest(WIN32_BASH_OCP, "#242 cmd_models: python3 PRESENT but the response is malformed JSON — the fallback fires for a REAL crash, not just a missing binary", () => {
   // Real (unstubbed) /usr/bin/python3 on this harness's scratch $PATH — json.loads() genuinely
   // raises json.decoder.JSONDecodeError on this body, a different failure mode than
   // pythonAbsent:true's exit-127 stub.
@@ -28999,7 +29724,7 @@ test("#242 cmd_models: python3 PRESENT but the response is malformed JSON — th
   assert.ok(r.stdout.includes("not-json-at-all"), `expected the raw (malformed) response echoed back, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 cmd_keys add: absent python3 shows the raw JSON — the ONLY place the new key is ever shown must not be lost", () => {
+posixTest(WIN32_BASH_OCP, "#242 cmd_keys add: absent python3 shows the raw JSON — the ONLY place the new key is ever shown must not be lost", () => {
   const r = _bwHarnessRun({
     args: ["keys", "add", "laptop-marker"], pythonAbsent: true, adminKey: "test-admin-key-marker",
     curlResponses: [{ match: "/api/keys", body: JSON.stringify({ name: "laptop-marker", key: "sk-marker-abc123" }) }],
@@ -29009,7 +29734,7 @@ test("#242 cmd_keys add: absent python3 shows the raw JSON — the ONLY place th
   assert.ok(r.stdout.includes("sk-marker-abc123"), `THE KEY ITSELF must still be visible in the raw fallback output — losing it here means it can never be retrieved again; got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 control: cmd_keys add with python3 PRESENT still prints the formatted key panel", () => {
+posixTest(WIN32_BASH_OCP, "#242 control: cmd_keys add with python3 PRESENT still prints the formatted key panel", () => {
   const r = _bwHarnessRun({
     args: ["keys", "add", "laptop-marker"], adminKey: "test-admin-key-marker",
     curlResponses: [{ match: "/api/keys", body: JSON.stringify({ name: "laptop-marker", key: "sk-marker-abc123" }) }],
@@ -29019,7 +29744,7 @@ test("#242 control: cmd_keys add with python3 PRESENT still prints the formatted
   assert.ok(r.stdout.includes("sk-marker-abc123"), `expected the formatted key line, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 cmd_keys add: python3 PRESENT but the response is malformed JSON — the key-loss-prevention fallback fires for a REAL crash too", () => {
+posixTest(WIN32_BASH_OCP, "#242 cmd_keys add: python3 PRESENT but the response is malformed JSON — the key-loss-prevention fallback fires for a REAL crash too", () => {
   const r = _bwHarnessRun({
     args: ["keys", "add", "laptop-marker"], adminKey: "test-admin-key-marker",
     curlResponses: [{ match: "/api/keys", body: "not-json-at-all" }],
@@ -29029,7 +29754,7 @@ test("#242 cmd_keys add: python3 PRESENT but the response is malformed JSON — 
   assert.ok(r.stdout.includes("not-json-at-all"), `expected the raw (malformed) response echoed back rather than losing it, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 cmd_keys revoke: absent python3 shows the raw revoke JSON instead of dying silently", () => {
+posixTest(WIN32_BASH_OCP, "#242 cmd_keys revoke: absent python3 shows the raw revoke JSON instead of dying silently", () => {
   const r = _bwHarnessRun({
     args: ["keys", "revoke", "laptop-marker"], pythonAbsent: true, adminKey: "test-admin-key-marker",
     curlResponses: [{ match: "/api/keys/laptop-marker", body: JSON.stringify({ revoked: true, idOrName: "laptop-marker" }) }],
@@ -29039,7 +29764,7 @@ test("#242 cmd_keys revoke: absent python3 shows the raw revoke JSON instead of 
   assert.ok(r.stdout.includes("laptop-marker"), `expected the raw revoke JSON on stdout, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 control: cmd_keys revoke with python3 PRESENT still prints the formatted confirmation", () => {
+posixTest(WIN32_BASH_OCP, "#242 control: cmd_keys revoke with python3 PRESENT still prints the formatted confirmation", () => {
   const r = _bwHarnessRun({
     args: ["keys", "revoke", "laptop-marker"], adminKey: "test-admin-key-marker",
     curlResponses: [{ match: "/api/keys/laptop-marker", body: JSON.stringify({ revoked: true, idOrName: "laptop-marker" }) }],
@@ -29052,7 +29777,7 @@ test("#242 control: cmd_keys revoke with python3 PRESENT still prints the format
 // SOME fallback before this PR, but it was one umbrella `2>/dev/null || { generic message; exit
 // 1; }` covering a curl failure and a python3 failure with the SAME misleading text regardless of
 // which actually happened — the identical misdiagnosis class the other nine sites were fixed for.
-test("#242 (10th site) cmd_keys list: absent python3 shows the raw keys JSON instead of the generic 'proxy unreachable' misdiagnosis", () => {
+posixTest(WIN32_BASH_OCP, "#242 (10th site) cmd_keys list: absent python3 shows the raw keys JSON instead of the generic 'proxy unreachable' misdiagnosis", () => {
   const r = _bwHarnessRun({
     args: ["keys"], pythonAbsent: true, adminKey: "test-admin-key-marker",
     curlResponses: [{ match: "/api/keys", body: JSON.stringify({ keys: [{ name: "laptop-marker", keyPreview: "sk-ab..12", revoked: false, created_at: "2026-08-01" }] }) }],
@@ -29063,7 +29788,7 @@ test("#242 (10th site) cmd_keys list: absent python3 shows the raw keys JSON ins
   assert.ok(r.stdout.includes("laptop-marker"), `expected the raw keys JSON on stdout, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 (10th site) control: cmd_keys list with python3 PRESENT still prints the formatted table", () => {
+posixTest(WIN32_BASH_OCP, "#242 (10th site) control: cmd_keys list with python3 PRESENT still prints the formatted table", () => {
   const r = _bwHarnessRun({
     args: ["keys"], adminKey: "test-admin-key-marker",
     curlResponses: [{ match: "/api/keys", body: JSON.stringify({ keys: [{ name: "laptop-marker", keyPreview: "sk-ab..12", revoked: false, created_at: "2026-08-01" }] }) }],
@@ -29072,7 +29797,7 @@ test("#242 (10th site) control: cmd_keys list with python3 PRESENT still prints 
   assert.ok(r.stdout.includes("API Keys") && r.stdout.includes("laptop-marker"), `expected the formatted keys table, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 (10th site) control: cmd_keys list with a genuinely unreachable proxy still reports THAT (not a python3 message)", () => {
+posixTest(WIN32_BASH_OCP, "#242 (10th site) control: cmd_keys list with a genuinely unreachable proxy still reports THAT (not a python3 message)", () => {
   // No curlResponses registered for "/api/keys" -> the harness's default curl stub refuses any
   // unhandled invocation (exit 94) -- close enough to "unreachable" for this assertion's purpose
   // (proving the curl-failure branch's own message is unaffected by this site's restructuring).
@@ -29081,7 +29806,7 @@ test("#242 (10th site) control: cmd_keys list with a genuinely unreachable proxy
   assert.ok(r.stderr.includes("Error: proxy unreachable"), `expected the curl-failure message preserved (#475: the network label is now exactly that), got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#242 cmd_settings (GET): absent python3 shows the raw settings JSON instead of dying silently", () => {
+posixTest(WIN32_BASH_OCP, "#242 cmd_settings (GET): absent python3 shows the raw settings JSON instead of dying silently", () => {
   const body = JSON.stringify({
     timeout: { value: 60000, unit: "ms", desc: "x" }, firstByteTimeout: { value: 15000, unit: "ms", desc: "x" },
     maxConcurrent: { value: 4, unit: "", desc: "x" },
@@ -29094,7 +29819,7 @@ test("#242 cmd_settings (GET): absent python3 shows the raw settings JSON instea
   assert.ok(r.stdout.includes("maxPromptChars"), `expected the raw settings JSON on stdout, got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 control: cmd_settings (GET) with python3 PRESENT still prints the formatted panel", () => {
+posixTest(WIN32_BASH_OCP, "#242 control: cmd_settings (GET) with python3 PRESENT still prints the formatted panel", () => {
   const body = JSON.stringify({
     timeout: { value: 60000, unit: "ms", desc: "x" }, firstByteTimeout: { value: 15000, unit: "ms", desc: "x" },
     maxConcurrent: { value: 4, unit: "", desc: "x" },
@@ -29116,28 +29841,28 @@ test("#242 control: cmd_settings (GET) with python3 PRESENT still prints the for
 // for the purpose of exercising this guard.
 console.log("\nocp display commands: 'proxy unreachable' guards write to stderr, not stdout (#242 review fix 3):");
 
-test("#242 fix-3 cmd_logs: 'Error: proxy unreachable' goes to stderr, stdout stays empty", () => {
+posixTest(WIN32_BASH_OCP, "#242 fix-3 cmd_logs: 'Error: proxy unreachable' goes to stderr, stdout stays empty", () => {
   const r = _bwHarnessRun({ args: ["logs"] });
   assert.notEqual(r.status, 0);
   assert.ok(r.stderr.includes("Error: proxy unreachable"), `expected the message on stderr, got: ${JSON.stringify(r.stderr)}`);
   assert.equal(r.stdout, "", `stdout must stay clean of the error text (a consumer piping this output would read it as data); got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 fix-3 cmd_models: 'Error: proxy unreachable' goes to stderr, stdout stays empty", () => {
+posixTest(WIN32_BASH_OCP, "#242 fix-3 cmd_models: 'Error: proxy unreachable' goes to stderr, stdout stays empty", () => {
   const r = _bwHarnessRun({ args: ["models"] });
   assert.notEqual(r.status, 0);
   assert.ok(r.stderr.includes("Error: proxy unreachable"), `expected the message on stderr, got: ${JSON.stringify(r.stderr)}`);
   assert.equal(r.stdout, "", `stdout must stay clean; got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 fix-3 cmd_settings (GET): 'Error: proxy unreachable' goes to stderr, stdout stays empty", () => {
+posixTest(WIN32_BASH_OCP, "#242 fix-3 cmd_settings (GET): 'Error: proxy unreachable' goes to stderr, stdout stays empty", () => {
   const r = _bwHarnessRun({ args: ["settings"] });
   assert.notEqual(r.status, 0);
   assert.ok(r.stderr.includes("Error: proxy unreachable"), `expected the message on stderr, got: ${JSON.stringify(r.stderr)}`);
   assert.equal(r.stdout, "", `stdout must stay clean; got: ${JSON.stringify(r.stdout)}`);
 });
 
-test("#242 fix-3 cmd_keys revoke: 'Error: proxy unreachable' goes to stderr, stdout stays empty", () => {
+posixTest(WIN32_BASH_OCP, "#242 fix-3 cmd_keys revoke: 'Error: proxy unreachable' goes to stderr, stdout stays empty", () => {
   const r = _bwHarnessRun({ args: ["keys", "revoke", "laptop-marker"], adminKey: "test-admin-key-marker" });
   assert.notEqual(r.status, 0);
   assert.ok(r.stderr.includes("Error: proxy unreachable"), `expected the message on stderr (#475: the network label is now exactly that), got: ${JSON.stringify(r.stderr)}`);
@@ -29162,7 +29887,7 @@ test("#242 fix-3 cmd_keys revoke: 'Error: proxy unreachable' goes to stderr, std
 // fixing that parity gap is in scope here because this PR rewrites these exact lines anyway.
 console.log("\nocp _curl call sites distinguish 'the command could not run' from 'the request failed' (#261):");
 
-test("#261 cmd_usage --by-key: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable' (generalizes #256's exact repro)", () => {
+posixTest(WIN32_BASH_OCP, "#261 cmd_usage --by-key: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable' (generalizes #256's exact repro)", () => {
   const r = _bwHarnessRun({ args: ["usage", "--by-key"], adminKey: "test-admin-key-marker", curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!r.stderr.includes("proxy unreachable") && !r.stdout.includes("proxy unreachable"),
@@ -29170,14 +29895,14 @@ test("#261 cmd_usage --by-key: curl missing from $PATH must be reported as a loc
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#261 control: cmd_usage --by-key with curl present but the proxy genuinely unreachable still says so", () => {
+posixTest(WIN32_BASH_OCP, "#261 control: cmd_usage --by-key with curl present but the proxy genuinely unreachable still says so", () => {
   const r = _bwHarnessRun({ args: ["usage", "--by-key"], adminKey: "test-admin-key-marker" });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(r.stderr.includes("Error: proxy unreachable"),  // #475: network label is now exactly this,
     `a GENUINE network failure must still be reported as such (proves the fix does not just delete the diagnosis), got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#261 cmd_usage (main): curl missing from $PATH must be reported as a local fault, not 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#261 cmd_usage (main): curl missing from $PATH must be reported as a local fault, not 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["usage"], curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!r.stderr.includes("proxy unreachable") && !r.stdout.includes("proxy unreachable"),
@@ -29185,14 +29910,14 @@ test("#261 cmd_usage (main): curl missing from $PATH must be reported as a local
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#261 control: cmd_usage (main) with curl present but the proxy genuinely unreachable still says so", () => {
+posixTest(WIN32_BASH_OCP, "#261 control: cmd_usage (main) with curl present but the proxy genuinely unreachable still says so", () => {
   const r = _bwHarnessRun({ args: ["usage"] });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(r.stderr.includes("Error: proxy unreachable"),
     `a GENUINE network failure must still be reported as such, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#261 cmd_keys add: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable or unauthorized'", () => {
+posixTest(WIN32_BASH_OCP, "#261 cmd_keys add: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable or unauthorized'", () => {
   const r = _bwHarnessRun({ args: ["keys", "add", "laptop-marker"], adminKey: "test-admin-key-marker", curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!r.stderr.includes("proxy unreachable") && !r.stdout.includes("proxy unreachable"),
@@ -29200,7 +29925,7 @@ test("#261 cmd_keys add: curl missing from $PATH must be reported as a local fau
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#261 control: cmd_keys add with curl present but the proxy genuinely unreachable still says so", () => {
+posixTest(WIN32_BASH_OCP, "#261 control: cmd_keys add with curl present but the proxy genuinely unreachable still says so", () => {
   const r = _bwHarnessRun({ args: ["keys", "add", "laptop-marker"], adminKey: "test-admin-key-marker" });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(r.stderr.includes("Error: proxy unreachable"),  // #475: the network label is now exactly this; the HTTP-error half has its own label
@@ -29222,7 +29947,7 @@ console.log("\nocp: a proxy that ANSWERED with an HTTP error is not \"unreachabl
 // The defect: `curl -sf` turns a 502-with-a-body into exit 22 and an EMPTY stderr (-s silences
 // curl's own message), so _curl_or_die's network branch printed "proxy unreachable" about a proxy
 // that had just answered /health -- and the body naming the real fault was discarded.
-test("#475: `ocp usage` on a 502 names the status and shows the proxy's own error, never 'unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#475: `ocp usage` on a 502 names the status and shows the proxy's own error, never 'unreachable'", () => {
   const body = JSON.stringify({ error: "Usage API returned 401 with no rate-limit headers", proxy: {} });
   // cmd_usage now fetches without -f and with the status appended, so the stub returns body + code.
   const r = _bwHarnessRun({ args: ["usage"], curlResponses: [{ match: "/usage", body: `${body}\n502`, exit: 0 }] });
@@ -29238,14 +29963,14 @@ test("#475: `ocp usage` on a 502 names the status and shows the proxy's own erro
 // The body is not always JSON: a reverse proxy in front of OCP answers 502 with "Bad Gateway". The
 // first version of the printer read stdin twice and showed NOTHING for that -- the shape this row
 // exists to keep visible.
-test("#475: `ocp usage` on a NON-JSON error body still shows the body", () => {
+posixTest(WIN32_BASH_OCP, "#475: `ocp usage` on a NON-JSON error body still shows the body", () => {
   const r = _bwHarnessRun({ args: ["usage"], curlResponses: [{ match: "/usage", body: "Bad Gateway\n502", exit: 0 }] });
   assert.notEqual(r.status, 0);
   assert.ok(r.stderr.includes("answered HTTP 502"), `status named; stderr=${JSON.stringify(r.stderr)}`);
   assert.ok(r.stderr.includes("Bad Gateway"), `a non-JSON body must still be shown; stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#475 control: `ocp usage` on a 200 still formats the plan as before", () => {
+posixTest(WIN32_BASH_OCP, "#475 control: `ocp usage` on a 200 still formats the plan as before", () => {
   // Shape copied from the formatter's own reads (plan.currentSession / plan.weeklyLimits.allModels
   // / plan.extraUsage.status / proxy / models), not guessed -- the first version of this fixture
   // spelled `weekly` and the control reddened on a KeyError, which is the fixture lying rather
@@ -29268,7 +29993,7 @@ test("#475 control: `ocp usage` on a 200 still formats the plan as before", () =
 // The general layer: every OTHER call site still uses -sf, so exit 22 must at least stop being
 // reported as unreachable there, even though the body is gone. `usage --by-key` hits /api/usage
 // through _curl_or_die with -sf.
-test("#475: _curl_or_die on curl exit 22 (HTTP error under -f) says 'answered', not 'unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#475: _curl_or_die on curl exit 22 (HTTP error under -f) says 'answered', not 'unreachable'", () => {
   const r = _bwHarnessRun({ args: ["usage", "--by-key"], adminKey: "test-admin-key-marker", curlResponses: [{ match: "/api/usage", body: "", exit: 22 }] });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(_bwCalled(r.log, "FAKE-CURL-CALL"), `premise: curl was invoked; log=${JSON.stringify(r.log)}`);
@@ -29280,7 +30005,7 @@ test("#475: _curl_or_die on curl exit 22 (HTTP error under -f) says 'answered', 
   assert.ok(/refused \/api\/usage/.test(r.stderr), `must say the proxy REFUSED, i.e. answered; stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#475 control: a genuine connection failure (curl exit 7) is STILL 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#475 control: a genuine connection failure (curl exit 7) is STILL 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["usage", "--by-key"], adminKey: "test-admin-key-marker", curlResponses: [{ match: "/api/usage", body: "", exit: 7 }] });
   assert.notEqual(r.status, 0);
   assert.ok(r.stderr.includes("proxy unreachable"), `exit 7 IS unreachable and must keep saying so; stderr=${JSON.stringify(r.stderr)}`);
@@ -29288,7 +30013,7 @@ test("#475 control: a genuine connection failure (curl exit 7) is STILL 'proxy u
 
 console.log("\nocp _curl_or_die: independent review round 1 fold-ins (exit 126, mktemp security):");
 
-test("#261 fold-in B (independent review round 1): curl present but NOT EXECUTABLE (exit 126) is reported as a local fault, not 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#261 fold-in B (independent review round 1): curl present but NOT EXECUTABLE (exit 126) is reported as a local fault, not 'proxy unreachable'", () => {
   // Reviewer's own repro: `chmod 000` a real curl -> exit 126 -> "Error: proxy unreachable...",
   // the exact headline this issue exists to kill, and this repo's own ENOEXEC footgun history
   // (a corrupted `claude` native binary) makes this a real, not merely theoretical, scenario.
@@ -29299,7 +30024,7 @@ test("#261 fold-in B (independent review round 1): curl present but NOT EXECUTAB
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#261 fold-in A (independent review round 1, security): a mktemp failure is FATAL, not a silent fallback to a predictable/world-readable/symlink-following temp path", () => {
+posixTest(WIN32_BASH_OCP, "#261 fold-in A (independent review round 1, security): a mktemp failure is FATAL, not a silent fallback to a predictable/world-readable/symlink-following temp path", () => {
   // The original fallback (`errfile="$TMPDIR/.ocp-curlerr.$$"`, used only when mktemp itself
   // failed) was 0644 at a PID-predictable path, and a plain `>` redirect follows a pre-existing
   // symlink there instead of refusing -- the review demonstrated a symlink-planted-in-advance
@@ -29346,7 +30071,7 @@ test("#261 fold-in A (independent review round 1, security): a mktemp failure is
 // heredoc.
 console.log("\nocp cmd_status / cmd_settings PATCH: two more silent-failure sites (#273):");
 
-test("#273 cmd_status: the money test — curl present but the proxy genuinely unreachable must not be COMPLETELY SILENT (reproduces the exact status=7/stdout=[]/stderr=[] signature)", () => {
+posixTest(WIN32_BASH_OCP, "#273 cmd_status: the money test — curl present but the proxy genuinely unreachable must not be COMPLETELY SILENT (reproduces the exact status=7/stdout=[]/stderr=[] signature)", () => {
   // exit:7, body:"" reproduces curl's own real silent-connection-failure shape under `-sf` —
   // verified directly against a real closed port before writing this fixture (see block comment
   // above) — rather than the harness's default-refusal arm, which (being a stub script, not a
@@ -29360,7 +30085,7 @@ test("#273 cmd_status: the money test — curl present but the proxy genuinely u
   assert.equal(r.stdout, "", `the diagnostic belongs on stderr, not stdout (a consumer piping 'ocp status' output must not read it as data); got stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#273 cmd_status: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable' or silence", () => {
+posixTest(WIN32_BASH_OCP, "#273 cmd_status: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable' or silence", () => {
   const r = _bwHarnessRun({ args: ["status"], curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!(r.stdout === "" && r.stderr === ""), `must not be silent; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
@@ -29369,14 +30094,14 @@ test("#273 cmd_status: curl missing from $PATH must be reported as a local fault
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#273 control: cmd_status with curl present and the proxy genuinely reachable still prints the (pretty-printed) status body (proves the fix does not just replace one silence with another)", () => {
+posixTest(WIN32_BASH_OCP, "#273 control: cmd_status with curl present and the proxy genuinely reachable still prints the (pretty-printed) status body (proves the fix does not just replace one silence with another)", () => {
   const r = _bwHarnessRun({ args: ["status"], curlResponses: [{ match: "/status", body: JSON.stringify({ ok: true, uptime: "1h" }) }] });
   assert.equal(r.status, 0, `expected a clean exit, got status=${r.status} stderr=${r.stderr}`);
   assert.ok(r.stdout.includes('"ok"') && r.stdout.includes("true"), `expected the status JSON on stdout, got: ${JSON.stringify(r.stdout)}`);
   assert.equal(r.stderr, "", `a successful run must not print anything to stderr; got: ${JSON.stringify(r.stderr)}`);
 });
 
-test("#273 cmd_settings PATCH: the money test — curl present but the proxy genuinely unreachable must not be COMPLETELY SILENT (reproduces the exact status=7/stdout=[]/stderr=[] signature)", () => {
+posixTest(WIN32_BASH_OCP, "#273 cmd_settings PATCH: the money test — curl present but the proxy genuinely unreachable must not be COMPLETELY SILENT (reproduces the exact status=7/stdout=[]/stderr=[] signature)", () => {
   const r = _bwHarnessRun({ args: ["settings", "maxPromptChars", "200000"], curlResponses: [{ match: "/settings", body: "", exit: 7 }] });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!(r.stdout === "" && r.stderr === ""),
@@ -29385,7 +30110,7 @@ test("#273 cmd_settings PATCH: the money test — curl present but the proxy gen
   assert.equal(r.stdout, "", `the diagnostic belongs on stderr, not stdout; got stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#273 cmd_settings PATCH: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable' or silence (reproduces the exact status=127/stdout=[]/stderr=[] signature)", () => {
+posixTest(WIN32_BASH_OCP, "#273 cmd_settings PATCH: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable' or silence (reproduces the exact status=127/stdout=[]/stderr=[] signature)", () => {
   const r = _bwHarnessRun({ args: ["settings", "maxPromptChars", "200000"], curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!(r.stdout === "" && r.stderr === ""), `must not be silent; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
@@ -29394,7 +30119,7 @@ test("#273 cmd_settings PATCH: curl missing from $PATH must be reported as a loc
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#273 control: cmd_settings PATCH with curl present and the proxy genuinely reachable still reports the result (proves the fix does not just replace one silence with another)", () => {
+posixTest(WIN32_BASH_OCP, "#273 control: cmd_settings PATCH with curl present and the proxy genuinely reachable still reports the result (proves the fix does not just replace one silence with another)", () => {
   const r = _bwHarnessRun({
     args: ["settings", "maxPromptChars", "200000"],
     curlResponses: [{ match: "/settings", body: JSON.stringify({ maxPromptChars: { value: 200000 } }) }],
@@ -29404,7 +30129,7 @@ test("#273 control: cmd_settings PATCH with curl present and the proxy genuinely
   assert.equal(r.stderr, "", `a successful run must not print anything to stderr; got: ${JSON.stringify(r.stderr)}`);
 });
 
-test("#273 non-regression: cmd_settings PATCH still surfaces server-side VALIDATION errors from a 2xx-or-not JSON body (the reason this call site deliberately omits curl's -f)", () => {
+posixTest(WIN32_BASH_OCP, "#273 non-regression: cmd_settings PATCH still surfaces server-side VALIDATION errors from a 2xx-or-not JSON body (the reason this call site deliberately omits curl's -f)", () => {
   // A validation failure is NOT a network fault -- the server answered, just with an `errors`
   // array instead of an accepted value. `_curl_or_die` must not be handed `-f` here, or curl
   // would swallow this body on a non-2xx response and this path would misreport a validation
@@ -29439,7 +30164,7 @@ test("#273 stream parity: cmd_status / cmd_settings PATCH 'proxy unreachable' gu
 // license. Tests mirror the cmd_status set exactly (same helper, same fixtures, same shape).
 console.log("\nocp cmd_health: the same silent-failure shape as cmd_status, found during PR #279's own independent review (#273):");
 
-test("#273 cmd_health: the money test — curl present but the proxy genuinely unreachable must not be COMPLETELY SILENT (reproduces the exact status=7/stdout=[]/stderr=[] signature)", () => {
+posixTest(WIN32_BASH_OCP, "#273 cmd_health: the money test — curl present but the proxy genuinely unreachable must not be COMPLETELY SILENT (reproduces the exact status=7/stdout=[]/stderr=[] signature)", () => {
   const r = _bwHarnessRun({ args: ["health"], curlResponses: [{ match: "/health", body: "", exit: 7 }] });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!(r.stdout === "" && r.stderr === ""),
@@ -29448,7 +30173,7 @@ test("#273 cmd_health: the money test — curl present but the proxy genuinely u
   assert.equal(r.stdout, "", `the diagnostic belongs on stderr, not stdout; got stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#273 cmd_health: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable' or silence", () => {
+posixTest(WIN32_BASH_OCP, "#273 cmd_health: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable' or silence", () => {
   const r = _bwHarnessRun({ args: ["health"], curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!(r.stdout === "" && r.stderr === ""), `must not be silent; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
@@ -29457,7 +30182,7 @@ test("#273 cmd_health: curl missing from $PATH must be reported as a local fault
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#273 control: cmd_health with curl present and the proxy genuinely reachable still prints the (pretty-printed) health body", () => {
+posixTest(WIN32_BASH_OCP, "#273 control: cmd_health with curl present and the proxy genuinely reachable still prints the (pretty-printed) health body", () => {
   const r = _bwHarnessRun({ args: ["health"], curlResponses: [{ match: "/health", body: JSON.stringify({ status: "ok", version: "3.26.0" }) }] });
   assert.equal(r.status, 0, `expected a clean exit, got status=${r.status} stderr=${r.stderr}`);
   assert.ok(r.stdout.includes('"status"') && r.stdout.includes("ok"), `expected the health JSON on stdout, got: ${JSON.stringify(r.stdout)}`);
@@ -29498,7 +30223,7 @@ test("#273 stream parity: cmd_health 'proxy unreachable' guard writes to stderr,
 // as a side effect of the fix rather than a separate change.
 console.log("\nocp: eight more silent-failure sites route through _curl_or_die (#278, generalizes #261's repro):");
 
-test("#278 cmd_logs: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#278 cmd_logs: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["logs"], curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!r.stderr.includes("proxy unreachable") && !r.stdout.includes("proxy unreachable"),
@@ -29506,14 +30231,14 @@ test("#278 cmd_logs: curl missing from $PATH must be reported as a local fault, 
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 control: cmd_logs with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#278 control: cmd_logs with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["logs"] });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(r.stderr.includes("Error: proxy unreachable"),
     `a GENUINE network failure must still be reported as such (proves the fix does not just delete the diagnosis), got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 cmd_models: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#278 cmd_models: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["models"], curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!r.stderr.includes("proxy unreachable") && !r.stdout.includes("proxy unreachable"),
@@ -29521,7 +30246,7 @@ test("#278 cmd_models: curl missing from $PATH must be reported as a local fault
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 fold-in (exit 126 coverage): cmd_models with curl present but NOT EXECUTABLE must also be reported as a local fault, not 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#278 fold-in (exit 126 coverage): cmd_models with curl present but NOT EXECUTABLE must also be reported as a local fault, not 'proxy unreachable'", () => {
   // Mirrors #261 fold-in B: the reviewer's own repro (`chmod 000` a real curl -> exit 126 +
   // "Permission denied") for at least one of this issue's eight sites, so exit 126 is proven
   // covered here too, not just exit 127 (curlAbsent).
@@ -29532,14 +30257,14 @@ test("#278 fold-in (exit 126 coverage): cmd_models with curl present but NOT EXE
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 control: cmd_models with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#278 control: cmd_models with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["models"] });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(r.stderr.includes("Error: proxy unreachable"),
     `a GENUINE network failure must still be reported as such, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 cmd_keys revoke: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable or unauthorized'", () => {
+posixTest(WIN32_BASH_OCP, "#278 cmd_keys revoke: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable or unauthorized'", () => {
   const r = _bwHarnessRun({ args: ["keys", "revoke", "laptop-marker"], adminKey: "test-admin-key-marker", curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!r.stderr.includes("proxy unreachable") && !r.stdout.includes("proxy unreachable"),
@@ -29547,14 +30272,14 @@ test("#278 cmd_keys revoke: curl missing from $PATH must be reported as a local 
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 control: cmd_keys revoke with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#278 control: cmd_keys revoke with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["keys", "revoke", "laptop-marker"], adminKey: "test-admin-key-marker" });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(r.stderr.includes("Error: proxy unreachable"),  // #475: the network label is now exactly this; the HTTP-error half has its own label
     `a GENUINE network failure must still be reported as such, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 cmd_keys list: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable or key management not available'", () => {
+posixTest(WIN32_BASH_OCP, "#278 cmd_keys list: curl missing from $PATH must be reported as a local fault, not 'proxy unreachable or key management not available'", () => {
   const r = _bwHarnessRun({ args: ["keys"], adminKey: "test-admin-key-marker", curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!r.stderr.includes("proxy unreachable") && !r.stdout.includes("proxy unreachable"),
@@ -29562,14 +30287,14 @@ test("#278 cmd_keys list: curl missing from $PATH must be reported as a local fa
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 control: cmd_keys list with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#278 control: cmd_keys list with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["keys"], adminKey: "test-admin-key-marker" });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(r.stderr.includes("Error: proxy unreachable"),  // #475: the network label is now exactly this; the HTTP-error half has its own label
     `a GENUINE network failure must still be reported as such, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 cmd_settings (GET): curl missing from $PATH must be reported as a local fault, not 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#278 cmd_settings (GET): curl missing from $PATH must be reported as a local fault, not 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["settings"], curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!r.stderr.includes("proxy unreachable") && !r.stdout.includes("proxy unreachable"),
@@ -29577,7 +30302,7 @@ test("#278 cmd_settings (GET): curl missing from $PATH must be reported as a loc
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl/the local command failure, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#278 control: cmd_settings (GET) with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
+posixTest(WIN32_BASH_OCP, "#278 control: cmd_settings (GET) with curl present but the proxy genuinely unreachable still says 'proxy unreachable'", () => {
   const r = _bwHarnessRun({ args: ["settings"] });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(r.stderr.includes("Error: proxy unreachable"),
@@ -29592,7 +30317,7 @@ test("#278 control: cmd_settings (GET) with curl present but the proxy genuinely
 // (3456) applies unmodified; this test file introduces no new port literal.
 console.log("\nocp cmd_connect: the eighth, higher-severity site — was a TRUE silence via 2>/dev/null (#278):");
 
-test("#278 cmd_connect: curl missing from $PATH must be reported as a local fault, not 'Cannot reach ...' — and must NOT carry the 'make sure OCP is running' hint (wrong advice for a local fault)", () => {
+posixTest(WIN32_BASH_OCP, "#278 cmd_connect: curl missing from $PATH must be reported as a local fault, not 'Cannot reach ...' — and must NOT carry the 'make sure OCP is running' hint (wrong advice for a local fault)", () => {
   const r = _bwHarnessRun({ args: ["connect", "192.0.2.1"], curlAbsent: true });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(!r.stderr.includes("Cannot reach") && !r.stdout.includes("Cannot reach"),
@@ -29604,7 +30329,7 @@ test("#278 cmd_connect: curl missing from $PATH must be reported as a local faul
     `stderr=${JSON.stringify(r.stderr)} stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#278 control: cmd_connect with curl present but the remote genuinely unreachable still surfaces 'Cannot reach ... make sure OCP is running ...'", () => {
+posixTest(WIN32_BASH_OCP, "#278 control: cmd_connect with curl present but the remote genuinely unreachable still surfaces 'Cannot reach ... make sure OCP is running ...'", () => {
   const r = _bwHarnessRun({ args: ["connect", "192.0.2.1"] });
   assert.notEqual(r.status, 0, `expected a nonzero exit; status=${r.status}`);
   assert.ok(r.stderr.includes("Cannot reach") && r.stderr.includes("make sure OCP is running"),
@@ -29633,7 +30358,7 @@ test("#278 cmd_connect: the diagnostic now goes to stderr, not stdout (previousl
 // would pass just as well as "we fixed it".
 console.log("\nocp: the remaining bare-curl probes distinguish a local fault from a remote condition (#296, #299, #300):");
 
-test("#296 ocp lan: curl missing from $PATH must NOT be narrated as 'bound to localhost only'", () => {
+posixTest(WIN32_BASH_OCP, "#296 ocp lan: curl missing from $PATH must NOT be narrated as 'bound to localhost only'", () => {
   const r = _bwHarnessRun({ args: ["lan"], curlAbsent: true });
   assert.ok(!r.stdout.includes("bound to localhost only") && !r.stderr.includes("bound to localhost only"),
     `a missing local curl must not be reported as a proxy bind-address fact — the remediation printed ` +
@@ -29644,7 +30369,7 @@ test("#296 ocp lan: curl missing from $PATH must NOT be narrated as 'bound to lo
     `the status line must decline to characterise LAN reachability at all, got stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#296 control: ocp lan with curl present but the port genuinely unreachable still says 'Not LAN-accessible'", () => {
+posixTest(WIN32_BASH_OCP, "#296 control: ocp lan with curl present but the port genuinely unreachable still says 'Not LAN-accessible'", () => {
   const r = _bwHarnessRun({ args: ["lan"] });
   assert.ok(r.stdout.includes("Not LAN-accessible"),
     `a GENUINE unreachable port must still produce the original diagnosis — proves the fix does not ` +
@@ -29653,7 +30378,7 @@ test("#296 control: ocp lan with curl present but the port genuinely unreachable
     `and must NOT take the undetermined arm, got stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#299 cmd_restart: curl missing from $PATH must NOT report a successful restart as 'Proxy not responding after restart'", () => {
+posixTest(WIN32_BASH_OCP, "#299 cmd_restart: curl missing from $PATH must NOT report a successful restart as 'Proxy not responding after restart'", () => {
   const r = _bwHarnessRun({ args: ["restart"], overrideCmdRestart: false, serviceStubsSucceed: true, curlAbsent: true });
   assert.ok(!r.stdout.includes("Proxy not responding after restart") && !r.stderr.includes("Proxy not responding after restart"),
     `this probe is the restart's OWN verdict and it reaches _cmd_update_light's restart_status (#255) — ` +
@@ -29664,7 +30389,7 @@ test("#299 cmd_restart: curl missing from $PATH must NOT report a successful res
   assert.ok(/curl/i.test(r.stderr), `expected the message to name curl, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#299 control: cmd_restart with curl present but the proxy genuinely not answering still says 'Proxy not responding after restart'", () => {
+posixTest(WIN32_BASH_OCP, "#299 control: cmd_restart with curl present but the proxy genuinely not answering still says 'Proxy not responding after restart'", () => {
   const r = _bwHarnessRun({ args: ["restart"], overrideCmdRestart: false, serviceStubsSucceed: true, curlHealthExit: 1 });
   assert.ok(r.stdout.includes("Proxy not responding after restart"),
     `a GENUINE post-restart failure must still be reported as such — proves the fix does not just ` +
@@ -29684,7 +30409,7 @@ test("#299 control: cmd_restart with curl present but the proxy genuinely not an
 // comes from the health probe rather than a subcommand's exit status, so the four combinations
 // of (command ok?, proxy up?) get four distinct messages instead of two.
 
-test("#325 (the money test): a command that fails ONCE then succeeds is retried, and the restart succeeds", () => {
+posixTest(WIN32_BASH_OCP, "#325 (the money test): a command that fails ONCE then succeeds is retried, and the restart succeeds", () => {
   // A self-counting command: exits 1 on the first invocation, 0 on the second. If cmd_restart
   // still ran each resolved command exactly once, this restart would be reported as failed.
   // NO `$`, backticks or `$((...))` anywhere in this command. The harness emits each resolved
@@ -29707,7 +30432,7 @@ test("#325 (the money test): a command that fails ONCE then succeeds is retried,
     "a recovered transient failure must not be reported as the proxy being down");
 });
 
-test("#325: command fails after retries AND the proxy is not answering → says the service is DOWN, and how to start it", () => {
+posixTest(WIN32_BASH_OCP, "#325: command fails after retries AND the proxy is not answering → says the service is DOWN, and how to start it", () => {
   // A resolved command is REQUIRED: resolveRestartStdout defaults to [], the loop reads nothing,
   // and restart_failed stays 0 no matter what serviceStubsSucceed says.
   const r = _bwHarnessRun({ args: ["restart"], overrideCmdRestart: false, serviceStubsSucceed: false,
@@ -29719,7 +30444,7 @@ test("#325: command fails after retries AND the proxy is not answering → says 
   assert.notEqual(r.status, 0, "and it must still be a failure exit");
 });
 
-test("#325: command fails after retries but the proxy IS answering → not a plain success, and not DOWN", () => {
+posixTest(WIN32_BASH_OCP, "#325: command fails after retries but the proxy IS answering → not a plain success, and not DOWN", () => {
   const r = _bwHarnessRun({ args: ["restart"], overrideCmdRestart: false, serviceStubsSucceed: false,
     resolveRestartStdout: ["systemctl restart -- ocp.service"], curlHealthExit: 0 });
   assert.ok(/service is UP/i.test(r.stdout) || /responding, but a restart command failed/i.test(r.stdout),
@@ -29728,7 +30453,7 @@ test("#325: command fails after retries but the proxy IS answering → not a pla
   assert.equal(r.status, 0, "the service is up, so this is not a failure for callers like _cmd_update_light");
 });
 
-test("#325 (precedence): a LOCAL curl fault must stay UNKNOWN and must never be reported as DOWN", () => {
+posixTest(WIN32_BASH_OCP, "#325 (precedence): a LOCAL curl fault must stay UNKNOWN and must never be reported as DOWN", () => {
   // The dangerous interaction: the new DOWN branch keys on "probe non-zero", and the local-fault
   // arm (#299) is also non-zero. If ordering were wrong, a machine that merely cannot RUN curl
   // would be told its proxy is dead — asserting a state nobody measured, which is the exact
@@ -29749,7 +30474,7 @@ test("#325 (precedence): a LOCAL curl fault must stay UNKNOWN and must never be 
     `and must offer the start command, since the stop half already ran; got stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#325 control: rc==2 with all commands SUCCEEDING keeps the original wording byte-for-byte", () => {
+posixTest(WIN32_BASH_OCP, "#325 control: rc==2 with all commands SUCCEEDING keeps the original wording byte-for-byte", () => {
   // Proves the split above did not simply rewrite the pre-existing #299 message for everyone.
   const r = _bwHarnessRun({ args: ["restart"], overrideCmdRestart: false, serviceStubsSucceed: true,
     resolveRestartStdout: ["systemctl restart -- ocp.service"], curlAbsent: true });
@@ -29763,7 +30488,7 @@ test("#325 control: rc==2 with all commands SUCCEEDING keeps the original wordin
 // by the #278 tests above) and never reach these. A `curlResponses` arm that exits 127 does it —
 // the stub runs and returns 127, which is indistinguishable from bash's own "command not found"
 // to `_curl_or_die`, since all it ever sees is the exit status and the captured stderr.
-test("#300 cmd_connect /v1/models: a local curl fault must NOT be narrated as 'key may be invalid or revoked'", () => {
+posixTest(WIN32_BASH_OCP, "#300 cmd_connect /v1/models: a local curl fault must NOT be narrated as 'key may be invalid or revoked'", () => {
   const r = _bwHarnessRun({
     args: ["connect", "192.0.2.1"],
     curlHealthExit: 0,
@@ -29776,7 +30501,7 @@ test("#300 cmd_connect /v1/models: a local curl fault must NOT be narrated as 'k
     `expected _curl_or_die's local-fault message to name curl, got stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#300 control: cmd_connect /v1/models with curl running and the remote genuinely refusing still names the key as a possible cause", () => {
+posixTest(WIN32_BASH_OCP, "#300 control: cmd_connect /v1/models with curl running and the remote genuinely refusing still names the key as a possible cause", () => {
   const r = _bwHarnessRun({
     args: ["connect", "192.0.2.1"],
     curlHealthExit: 0,
@@ -30133,7 +30858,7 @@ test("issue #233 defect 1: lsof is invoked at its absolute path (/usr/sbin/lsof)
 // complaint: "cmd_restart currently has no failure exit code at all").
 console.log("\ncmd_restart resolver wiring (#224):");
 
-test("#224: cmd_restart refuses when the resolver can't determine the restart target -- no hard-coded fallback, real exit code", () => {
+posixTest(WIN32_BASH_OCP, "#224: cmd_restart refuses when the resolver can't determine the restart target -- no hard-coded fallback, real exit code", () => {
   const r = _bwHarnessRun({
     args: ["restart"],
     overrideCmdRestart: false,
@@ -30162,7 +30887,7 @@ test("#224: cmd_restart refuses when the resolver can't determine the restart ta
   }
 });
 
-test("#224: cmd_restart runs the resolver's actual resolved command, not the old hard-coded guess", () => {
+posixTest(WIN32_BASH_OCP, "#224: cmd_restart runs the resolver's actual resolved command, not the old hard-coded guess", () => {
   const r = _bwHarnessRun({
     args: ["restart"],
     overrideCmdRestart: false,
@@ -30193,7 +30918,7 @@ test("#224: cmd_restart runs the resolver's actual resolved command, not the old
 // the DEFAULT curl stub's own refusal for any URL other than "*/health*" (exit 94) already
 // reproduces "the /usage probe fails" without needing one -- `curl -sf` on a non-2xx/unreachable
 // response is exactly what makes cmd_usage's own guard fire.
-test("#241 MEDIUM-2 (the money test): a healthy restart with a merely-cosmetic /usage display failure must NOT make cmd_restart itself report failure", () => {
+posixTest(WIN32_BASH_OCP, "#241 MEDIUM-2 (the money test): a healthy restart with a merely-cosmetic /usage display failure must NOT make cmd_restart itself report failure", () => {
   const r = _bwHarnessRun({
     args: ["restart"], overrideCmdRestart: false,
     resolveRestartExit: 0, resolveRestartStdout: ["true"],
@@ -30206,7 +30931,7 @@ test("#241 MEDIUM-2 (the money test): a healthy restart with a merely-cosmetic /
   assert.ok(r.stdout.includes("✓ Proxy restarted successfully."), `expected the success line; stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#241 MEDIUM-2: the SAME scenario end-to-end through _cmd_update_light -- a healthy restart's cosmetic /usage failure must not make the light path report overall failure either", () => {
+posixTest(WIN32_BASH_OCP, "#241 MEDIUM-2: the SAME scenario end-to-end through _cmd_update_light -- a healthy restart's cosmetic /usage failure must not make the light path report overall failure either", () => {
   const r = _bwHarnessRun({
     kind: "update", args: ["update"], overrideCmdRestart: false,
     resolveRestartExit: 0, resolveRestartStdout: ["true"],
@@ -30218,7 +30943,7 @@ test("#241 MEDIUM-2: the SAME scenario end-to-end through _cmd_update_light -- a
     `stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#224: _cmd_update_light no longer swallows cmd_restart's refusal (operator sees why it failed, and the exit code is non-zero)", () => {
+posixTest(WIN32_BASH_OCP, "#224: _cmd_update_light no longer swallows cmd_restart's refusal (operator sees why it failed, and the exit code is non-zero)", () => {
   const r = _bwHarnessRun({
     kind: "update",
     args: ["update"],
@@ -30259,7 +30984,7 @@ test("#224: _cmd_update_light no longer swallows cmd_restart's refusal (operator
 // 0, still calm, still on stdout).
 console.log("\ncmd_restart gateway: 'not found on $PATH' vs 'installed and failed' (#263):");
 
-test("#263 cmd_restart gateway: openclaw not found on $PATH is reported once, calmly, on stdout, and reports SUCCESS", () => {
+posixTest(WIN32_BASH_OCP, "#263 cmd_restart gateway: openclaw not found on $PATH is reported once, calmly, on stdout, and reports SUCCESS", () => {
   const r = _bwHarnessRun({ args: ["restart", "gateway"], overrideCmdRestart: false, openclawAbsent: true });
   assert.equal(r.status, 0,
     `absence of an OPTIONAL sibling tool must not fail 'ocp restart gateway'; status=${r.status} ` +
@@ -30272,7 +30997,7 @@ test("#263 cmd_restart gateway: openclaw not found on $PATH is reported once, ca
   assert.ok(_bwCalled(r.log, "FAKE-OPENCLAW-ABSENT-CALL"), `sanity check the absent stub was actually reached; log=${JSON.stringify(r.log)}`);
 });
 
-test("#263 cmd_restart gateway: openclaw installed but its OWN restart fails is reported LOUDLY, on stderr, with a nonzero exit", () => {
+posixTest(WIN32_BASH_OCP, "#263 cmd_restart gateway: openclaw installed but its OWN restart fails is reported LOUDLY, on stderr, with a nonzero exit", () => {
   const r = _bwHarnessRun({ args: ["restart", "gateway"], overrideCmdRestart: false });
   assert.notEqual(r.status, 0,
     `a REAL failure of an installed tool must be reported as failure, not silently treated like ` +
@@ -30282,14 +31007,14 @@ test("#263 cmd_restart gateway: openclaw installed but its OWN restart fails is 
   assert.ok(_bwCalled(r.log, "FAKE-OPENCLAW-CALL"), `sanity check the (installed) stub was actually reached; log=${JSON.stringify(r.log)}`);
 });
 
-test("#263 control: cmd_restart gateway with openclaw installed and succeeding reports success and shows openclaw's own output", () => {
+posixTest(WIN32_BASH_OCP, "#263 control: cmd_restart gateway with openclaw installed and succeeding reports success and shows openclaw's own output", () => {
   const r = _bwHarnessRun({ args: ["restart", "gateway"], overrideCmdRestart: false, serviceStubsSucceed: true });
   assert.equal(r.status, 0, `expected a clean exit; status=${r.status} stderr=${JSON.stringify(r.stderr)}`);
   assert.ok(r.stdout.includes("gateway restarted"), `expected openclaw's own reported output, got stdout=${JSON.stringify(r.stdout)}`);
   assert.ok(r.stdout.includes("✓ Gateway restarted."), `expected the success line, got stdout=${JSON.stringify(r.stdout)}`);
 });
 
-test("#263 the money contrast: 'not found on $PATH' (exit 0) and 'installed and failed' (nonzero) are genuinely distinguishable exit codes -- the bug's own complaint was that they were not", () => {
+posixTest(WIN32_BASH_OCP, "#263 the money contrast: 'not found on $PATH' (exit 0) and 'installed and failed' (nonzero) are genuinely distinguishable exit codes -- the bug's own complaint was that they were not", () => {
   const absent = _bwHarnessRun({ args: ["restart", "gateway"], overrideCmdRestart: false, openclawAbsent: true });
   const failed = _bwHarnessRun({ args: ["restart", "gateway"], overrideCmdRestart: false });
   assert.equal(absent.status, 0, `not-found-on-$PATH must be status 0; got ${absent.status}`);
@@ -30307,7 +31032,7 @@ test("#263 the money contrast: 'not found on $PATH' (exit 0) and 'installed and 
 // removal this reintroduced #263's own defect through the very marker meant to fix it: a real
 // gateway failure silently reported as a successful no-op. This is the regression test for that
 // specific text-arm, using the harness's new openclawFailExit/openclawFailOutput fixtures.
-test("#263 case 6 (independent review round 1, blocking): openclaw installed and genuinely failing, whose own output happens to contain the phrase 'command not found', must still be reported LOUDLY and non-zero", () => {
+posixTest(WIN32_BASH_OCP, "#263 case 6 (independent review round 1, blocking): openclaw installed and genuinely failing, whose own output happens to contain the phrase 'command not found', must still be reported LOUDLY and non-zero", () => {
   const r = _bwHarnessRun({
     args: ["restart", "gateway"], overrideCmdRestart: false,
     openclawFailExit: 2,
@@ -30336,7 +31061,7 @@ test("#263 case 6 (independent review round 1, blocking): openclaw installed and
 // restarting -- only `curl $PROXY/health` told the truth in the real incident.
 console.log("\n_cmd_update_light post-flight verification + --target handling (#241):");
 
-test("#241 (the money test): light path reports FAILURE when post-flight verification does not confirm the new version, even though cmd_restart itself reported success", () => {
+posixTest(WIN32_BASH_OCP, "#241 (the money test): light path reports FAILURE when post-flight verification does not confirm the new version, even though cmd_restart itself reported success", () => {
   // overrideCmdRestart stays at its default (true): the FAKE-CMD-RESTART-CALLED stub always
   // echoes "Restarting proxy..." / "✓ Proxy restarted successfully." and returns 0 -- exactly
   // the pre-#241 failure mode (a restart that LOOKS successful while the service is still
@@ -30352,7 +31077,7 @@ test("#241 (the money test): light path reports FAILURE when post-flight verific
     `updated, service stale, reported success anyway); status=${r.status}`);
 });
 
-test("#241 control: light path reports SUCCESS when post-flight verification confirms the new version (proves the money test's failure is real, not the path just always failing now)", () => {
+posixTest(WIN32_BASH_OCP, "#241 control: light path reports SUCCESS when post-flight verification confirms the new version (proves the money test's failure is real, not the path just always failing now)", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update"], postFlightExit: 0 });
   assert.equal(r.status, 0, `expected a clean exit when post-flight succeeds; status=${r.status} stderr=${r.stderr}`);
   assert.ok(_bwCalled(r.log, "FAKE-CMD-RESTART-CALLED"), `cmd_restart must run; log=${JSON.stringify(r.log)}`);
@@ -30368,7 +31093,7 @@ test("#241 control: light path reports SUCCESS when post-flight verification con
 // where the pull ACTUALLY changes the version (simulateGitPullVersionBump) and a node stub that
 // only succeeds for the CORRECT post-pull target (postFlightExpectedTarget) — so using the stale
 // value now fails this test with a target-mismatch, not merely produces the same log line.
-test("#241 MEDIUM-3: post-flight verification target reflects the version the pull ACTUALLY landed on (v3.27.0), not the stale pre-pull version (v3.26.0)", () => {
+posixTest(WIN32_BASH_OCP, "#241 MEDIUM-3: post-flight verification target reflects the version the pull ACTUALLY landed on (v3.27.0), not the stale pre-pull version (v3.26.0)", () => {
   const r = _bwHarnessRun({
     kind: "update", args: ["update"],
     simulateGitPullVersionBump: true,
@@ -30392,7 +31117,7 @@ test("#241 MEDIUM-3: post-flight verification target reflects the version the pu
 // exit code 0, looking like a clean success -- and "Verifying restart...", the post-flight call,
 // and everything after it would simply never run. Content-based assertions (not just the exit
 // code, which would misleadingly still read as "0 = fine") are what catch that.
-test("#241 LOW-4: the outer subshell around cmd_restart actually contains an exit() reached through its success path -- post-flight still runs afterward", () => {
+posixTest(WIN32_BASH_OCP, "#241 LOW-4: the outer subshell around cmd_restart actually contains an exit() reached through its success path -- post-flight still runs afterward", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update"], cmdRestartStubExits: true, postFlightExit: 0 });
   assert.ok(_bwCalled(r.log, "FAKE-CMD-RESTART-CALLED"), `cmd_restart (stub) must have run; log=${JSON.stringify(r.log)}`);
   assert.ok(r.log.some((l) => l.includes("FAKE-NODE-CALL") && l.includes("--post-flight-only")),
@@ -30404,7 +31129,7 @@ test("#241 LOW-4: the outer subshell around cmd_restart actually contains an exi
   assert.equal(r.status, 0, `expected a clean success given postFlightExit:0; status=${r.status} stderr=${r.stderr}`);
 });
 
-test("#241: a resolver refusal (cmd_restart itself fails) is NOT masked into success by post-flight happening to answer anyway", () => {
+posixTest(WIN32_BASH_OCP, "#241: a resolver refusal (cmd_restart itself fails) is NOT masked into success by post-flight happening to answer anyway", () => {
   // overrideCmdRestart:false lets the REAL cmd_restart run; the resolver refuses, so cmd_restart
   // itself returns non-zero (restart_status). postFlightExit defaults to 0 (the fake node stub
   // would "succeed") -- this proves the combined check does not let a lucky post-flight result
@@ -30430,7 +31155,7 @@ test("#241: a resolver refusal (cmd_restart itself fails) is NOT masked into suc
 // real reason. The fix: skip strict post-flight verification (which cannot succeed without a
 // known target anyway) and say so explicitly instead of either blocking a real success or
 // silently claiming a verified one.
-test("#241 MEDIUM-1 (the money test): a python3 failure isolated to the package.json version read does NOT force the light path to report failure", () => {
+posixTest(WIN32_BASH_OCP, "#241 MEDIUM-1 (the money test): a python3 failure isolated to the package.json version read does NOT force the light path to report failure", () => {
   const r = _bwHarnessRun({
     kind: "update", args: ["update"], pythonPackageJsonFails: true,
     // postFlightExit deliberately NOT set to 0 here -- if the code wrongly still called
@@ -30448,7 +31173,7 @@ test("#241 MEDIUM-1 (the money test): a python3 failure isolated to the package.
     `--post-flight-only must not be invoked with an unverifiable "v?" target at all; log=${JSON.stringify(r.log)}`);
 });
 
-test("#241 MEDIUM-1 control: with python3 fully healthy, the SAME scenario still runs strict post-flight verification normally", () => {
+posixTest(WIN32_BASH_OCP, "#241 MEDIUM-1 control: with python3 fully healthy, the SAME scenario still runs strict post-flight verification normally", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update"], postFlightExit: 0 });
   assert.equal(r.status, 0, `expected success; status=${r.status} stderr=${r.stderr}`);
   assert.ok(r.log.some((l) => l.includes("FAKE-NODE-CALL") && l.includes("--post-flight-only") && l.includes("v3.26.0")),
@@ -30473,7 +31198,7 @@ test("#241 MEDIUM-1: postFlightOk() itself, driven directly, confirms WHY 'v?' i
 // `--target=vX.Y.Z` (one token, the equals form) must be detected — the equals form is exactly
 // the silently-ignored pin this fix exists to eliminate, and the original guard only matched the
 // two-token form.
-test("#241: --target (two-token form) on the light path prints an explicit no-op warning on STDERR instead of being silently ignored", () => {
+posixTest(WIN32_BASH_OCP, "#241: --target (two-token form) on the light path prints an explicit no-op warning on STDERR instead of being silently ignored", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update", "--target", "v9.9.9"] });
   assert.ok(r.stderr.includes("--target v9.9.9 is not honored on the light/patch-bump path"),
     `expected the explicit --target no-op warning on stderr, got: ${JSON.stringify(r.stderr)}`);
@@ -30482,7 +31207,7 @@ test("#241: --target (two-token form) on the light path prints an explicit no-op
   assert.ok(_bwCalled(r.log, "FAKE-GIT-CALL"), `--target must not BLOCK the ordinary light-path update; log=${JSON.stringify(r.log)}`);
 });
 
-test("#241 LOW-6: --target=vX.Y.Z (equals form, one token) is ALSO detected, not just the two-token form", () => {
+posixTest(WIN32_BASH_OCP, "#241 LOW-6: --target=vX.Y.Z (equals form, one token) is ALSO detected, not just the two-token form", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update", "--target=v9.9.9"] });
   assert.ok(r.stderr.includes("--target v9.9.9 is not honored on the light/patch-bump path"),
     `expected the equals form to be recognized and its value extracted; stderr=${JSON.stringify(r.stderr)}`);
@@ -30495,7 +31220,7 @@ test("#241 control: light path WITHOUT --target prints no --target warning at al
     `must not print the --target warning when --target was never passed; stdout=${JSON.stringify(r.stdout)} stderr=${JSON.stringify(r.stderr)}`);
 });
 
-test("#241: --target warning still fires under --dry-run (detected before the dry-run early-return, matching --target reaching this function per #235)", () => {
+posixTest(WIN32_BASH_OCP, "#241: --target warning still fires under --dry-run (detected before the dry-run early-return, matching --target reaching this function per #235)", () => {
   const r = _bwHarnessRun({ kind: "update", args: ["update", "--target", "v9.9.9", "--dry-run"] });
   assert.ok(r.stderr.includes("--target v9.9.9 is not honored on the light/patch-bump path"),
     `expected the warning even under --dry-run, got stderr=${JSON.stringify(r.stderr)}`);
@@ -30503,7 +31228,7 @@ test("#241: --target warning still fires under --dry-run (detected before the dr
   assert.ok(!_bwCalled(r.log, "FAKE-GIT-CALL"), `--dry-run must still prevent the git pull; log=${JSON.stringify(r.log)}`);
 });
 
-test("#241: cmd_update_help documents the light-path --target caveat", () => {
+posixTest(WIN32_BASH_OCP, "#241: cmd_update_help documents the light-path --target caveat", () => {
   const r = _bwHarnessRun({ args: ["update", "--help"] });
   assert.equal(r.status, 0, `expected --help to exit cleanly; status=${r.status} stderr=${r.stderr}`);
   assert.ok(r.stdout.includes("--target"), `expected --target to be mentioned at all in help output; got: ${JSON.stringify(r.stdout)}`);
@@ -30515,7 +31240,7 @@ test("#241: cmd_update_help documents the light-path --target caveat", () => {
 // untouched by this PR -- _cmd_update_light is a distinct function; this PR does not modify
 // _cmd_update_restart at all. Re-asserts the pre-existing "non-regression control" test's own
 // invariant explicitly under the #241 banner so a future reviewer sees it was checked here too.
-test("#241 non-regression: _cmd_update_restart (the sibling 'restart' kind) is unaffected -- still restarts + post-flight verifies, never touches git", () => {
+posixTest(WIN32_BASH_OCP, "#241 non-regression: _cmd_update_restart (the sibling 'restart' kind) is unaffected -- still restarts + post-flight verifies, never touches git", () => {
   const r = _bwHarnessRun({ kind: "restart", args: ["update"] });
   assert.ok(!_bwCalled(r.log, "FAKE-GIT-CALL"), `restart kind must never touch git; log=${JSON.stringify(r.log)}`);
   assert.ok(_bwCalled(r.log, "FAKE-CMD-RESTART-CALLED"), `cmd_restart must run; log=${JSON.stringify(r.log)}`);
@@ -30710,7 +31435,7 @@ function _cuArgv(log) {
   return { argc, args };
 }
 
-test("ocp `ocp keys` (list) must not die with 'unbound variable' when _AUTH_ARGS is empty (bash 3.2 set -u, issue #256)", () => {
+posixTest(WIN32_BASH_OCP, "ocp `ocp keys` (list) must not die with 'unbound variable' when _AUTH_ARGS is empty (bash 3.2 set -u, issue #256)", () => {
   const r = _cuRun(["keys"], [
     `  *"/api/keys"*)`,
     `    echo '{"keys": []}'`,
@@ -30742,7 +31467,7 @@ test("ocp `ocp keys` (list) must not die with 'unbound variable' when _AUTH_ARGS
     `no curl argument may be an empty string; args=${JSON.stringify(args)}`);
 });
 
-test("ocp `ocp usage --by-key` must not die with 'unbound variable' when _AUTH_ARGS is empty (bash 3.2 set -u, issue #256)", () => {
+posixTest(WIN32_BASH_OCP, "ocp `ocp usage --by-key` must not die with 'unbound variable' when _AUTH_ARGS is empty (bash 3.2 set -u, issue #256)", () => {
   const r = _cuRun(["usage", "--by-key"], [
     `  *"/api/usage"*)`,
     `    echo '{"byKey": []}'`,
@@ -33074,6 +33799,586 @@ ltTest("ADR 0020: an unparseable OCP_ALLOWED_HOSTS entry is REPORTED at boot, no
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
 });
 
+// ── ADR 0025 (#542): OCP_TRUST_LOOPBACK=0 (same-host reverse proxy auth enforcement) ────────
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0025 (#542): OCP_TRUST_LOOPBACK=0 enforces shared-mode auth on loopback and hides /health anonymousKey", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  try {
+    const { child, buf, port } = await ltBootFresh(
+      { CLAUDE_BIN: fake, CLAUDE_AUTH_MODE: "shared", PROXY_API_KEY: "test-shared-542", OCP_TRUST_LOOPBACK: "0" }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("Loopback trust: disabled") || buf.exit != null),
+        `boot banner did not announce disabled loopback trust — ${ltDiag(buf)}`);
+      const noTokModels = await fetch(`http://127.0.0.1:${port}/v1/models`);
+      assert.equal(noTokModels.status, 401, `loopback without token must be 401 on /v1/models; got ${noTokModels.status}`);
+      const noTokSettings = await fetch(`http://127.0.0.1:${port}/settings`);
+      assert.equal(noTokSettings.status, 401, `loopback without token must be 401 on /settings; got ${noTokSettings.status}`);
+      const wrongTok = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { Authorization: "Bearer wrong-key" } });
+      assert.equal(wrongTok.status, 401, `wrong Bearer token on loopback must be 401; got ${wrongTok.status}`);
+      const okModels = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { Authorization: "Bearer test-shared-542" } });
+      assert.equal(okModels.status, 200, `valid shared key on loopback must be 200 on /v1/models; got ${okModels.status}`);
+      const okSettings = await fetch(`http://127.0.0.1:${port}/settings`, { headers: { Authorization: "Bearer test-shared-542" } });
+      assert.equal(okSettings.status, 200, `valid shared key on loopback must be 200 on /settings; got ${okSettings.status}`);
+      const healthRes = await fetch(`http://127.0.0.1:${port}/health`, { headers: { "X-Forwarded-For": "203.0.113.8" } });
+      assert.equal(healthRes.status, 200, `/health must remain public; got ${healthRes.status}`);
+      const healthBody = await healthRes.json();
+      assert.equal(Object.hasOwn(healthBody, "anonymousKey"), false,
+        `/health must omit anonymousKey on loopback when OCP_TRUST_LOOPBACK=0 (without PROXY_ADVERTISE_ANON_KEY=1)`);
+      assert.ok(!buf.err.includes("loopback_forwarded_header_seen"),
+        `when OCP_TRUST_LOOPBACK=0 is already active, X-Forwarded-For must NOT emit the bypass warning — ${ltDiag(buf)}`);
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "adr25-shared", 5000); }
+  } finally { _ltRmRetry(dir); }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0025 (#542): OCP_TRUST_LOOPBACK=0 enforces multi-mode auth, admin gate, and /health anonymousKey hiding on loopback", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  try {
+    const { child, buf, port } = await ltBootFresh(
+      { CLAUDE_BIN: fake, CLAUDE_AUTH_MODE: "multi", OCP_ADMIN_KEY: "test-admin-542", PROXY_ANONYMOUS_KEY: "test-anon-542", OCP_TRUST_LOOPBACK: "0" }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("Loopback trust: disabled") || buf.exit != null),
+        `boot banner did not announce disabled loopback trust — ${ltDiag(buf)}`);
+      const anonKeys = await fetch(`http://127.0.0.1:${port}/api/keys`);
+      assert.equal(anonKeys.status, 403, `keyless loopback in multi mode must not be admin (/api/keys); got ${anonKeys.status}`);
+      const anonSettings = await fetch(`http://127.0.0.1:${port}/settings`);
+      assert.equal(anonSettings.status, 403, `keyless loopback in multi mode must not be admin (/settings); got ${anonSettings.status}`);
+      const badTok = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { Authorization: "Bearer ocp_invalid" } });
+      assert.equal(badTok.status, 401, `invalid token on loopback in multi mode must be 401; got ${badTok.status}`);
+
+      // Mint a regular DB key using OCP_ADMIN_KEY, then confirm it can call /v1/models but NOT /api/keys.
+      const createRes = await fetch(`http://127.0.0.1:${port}/api/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer test-admin-542" },
+        body: JSON.stringify({ name: "loopback-user" }),
+      });
+      assert.equal(createRes.status, 201, `admin key must still mint keys on loopback; got ${createRes.status}`);
+      const { key: userKey } = await createRes.json();
+      assert.ok(userKey, "expected minted key");
+      const userModels = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { Authorization: `Bearer ${userKey}` } });
+      assert.equal(userModels.status, 200, `regular DB key must be admitted on /v1/models; got ${userModels.status}`);
+      const userAdmin = await fetch(`http://127.0.0.1:${port}/api/keys`, { headers: { Authorization: `Bearer ${userKey}` } });
+      assert.equal(userAdmin.status, 403, `regular DB key on loopback must NOT be admin; got ${userAdmin.status}`);
+      const adminSettings = await fetch(`http://127.0.0.1:${port}/settings`, { headers: { Authorization: "Bearer test-admin-542" } });
+      assert.equal(adminSettings.status, 200, `OCP_ADMIN_KEY must still access /settings; got ${adminSettings.status}`);
+
+      const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
+      assert.equal(healthRes.status, 200);
+      const healthBody = await healthRes.json();
+      assert.equal(Object.hasOwn(healthBody, "anonymousKey"), false,
+        `/health must omit anonymousKey on loopback when OCP_TRUST_LOOPBACK=0 even if PROXY_ANONYMOUS_KEY is set`);
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "adr25-multi", 5000); }
+  } finally { _ltRmRetry(dir); }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0025 (#542) control: default OCP_TRUST_LOOPBACK keeps loopback trusted and warns ONCE on X-Forwarded-For/Forwarded", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  try {
+    const { child, buf, port } = await ltBootFresh(
+      { CLAUDE_BIN: fake, CLAUDE_AUTH_MODE: "shared", PROXY_API_KEY: "test-shared-542", OCP_TRUST_LOOPBACK: "" }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.exit != null),
+        `server did not start — ${ltDiag(buf)}`);
+      const modelsRes = await fetch(`http://127.0.0.1:${port}/v1/models`);
+      assert.equal(modelsRes.status, 200, `default loopback must stay admitted; got ${modelsRes.status}`);
+      const settingsRes = await fetch(`http://127.0.0.1:${port}/settings`);
+      assert.equal(settingsRes.status, 200, `default loopback must stay admin; got ${settingsRes.status}`);
+      const healthBody = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
+      assert.equal(Object.hasOwn(healthBody, "anonymousKey"), true,
+        `default loopback /health must still include anonymousKey`);
+      assert.ok(!buf.err.includes("loopback_forwarded_header_seen"),
+        `ordinary loopback requests WITHOUT forwarding headers must NOT trigger loopback_forwarded_header_seen — ${ltDiag(buf)}`);
+
+      const fwd1 = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { "X-Forwarded-For": "203.0.113.9" } });
+      assert.equal(fwd1.status, 200, `warning must not change response status; got ${fwd1.status}`);
+      assert.ok(await ltWait(() => buf.err.includes("loopback_forwarded_header_seen"), 5000),
+        `loopback request with X-Forwarded-For while auth enabled must log loopback_forwarded_header_seen — ${ltDiag(buf)}`);
+      const fwd2 = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { Forwarded: "for=203.0.113.10" } });
+      assert.equal(fwd2.status, 200);
+      await new Promise((r) => setTimeout(r, 50));
+      const hits = (buf.err.match(/loopback_forwarded_header_seen/g) || []).length;
+      assert.equal(hits, 1, `loopback_forwarded_header_seen must be one-shot (expected 1, got ${hits})`);
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "adr25-control", 5000); }
+  } finally { _ltRmRetry(dir); }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0025 (#542): RFC 7239 Forwarded header triggers the one-shot warning; AUTH_MODE=none does not", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  try {
+    const boot1 = await ltBootFresh(
+      { CLAUDE_BIN: fake, CLAUDE_AUTH_MODE: "shared", PROXY_API_KEY: "test-shared-542", OCP_TRUST_LOOPBACK: "" }, dir);
+    try {
+      assert.ok(await ltWait(() => boot1.buf.out.includes("listening on") || boot1.buf.exit != null),
+        `server did not start — ${ltDiag(boot1.buf)}`);
+      const r = await fetch(`http://127.0.0.1:${boot1.port}/v1/models`, { headers: { Forwarded: "for=203.0.113.10" } });
+      assert.equal(r.status, 200);
+      assert.ok(await ltWait(() => boot1.buf.err.includes("loopback_forwarded_header_seen"), 5000),
+        `RFC 7239 Forwarded header must trigger loopback_forwarded_header_seen — ${ltDiag(boot1.buf)}`);
+    } finally { boot1.child.kill("SIGKILL"); await ltDrain(() => boot1.buf.closed, "adr25-fwd", 5000); }
+
+    const boot2 = await ltBootFresh(
+      { CLAUDE_BIN: fake, CLAUDE_AUTH_MODE: "none", OCP_TRUST_LOOPBACK: "" }, dir);
+    try {
+      assert.ok(await ltWait(() => boot2.buf.out.includes("listening on") || boot2.buf.exit != null),
+        `server did not start — ${ltDiag(boot2.buf)}`);
+      const r = await fetch(`http://127.0.0.1:${boot2.port}/v1/models`, { headers: { "X-Forwarded-For": "203.0.113.11" } });
+      assert.equal(r.status, 200);
+      assert.ok(!boot2.buf.err.includes("loopback_forwarded_header_seen"),
+        `AUTH_MODE=none has no auth to bypass and must NOT emit loopback_forwarded_header_seen — ${ltDiag(boot2.buf)}`);
+    } finally { boot2.child.kill("SIGKILL"); await ltDrain(() => boot2.buf.closed, "adr25-none-fwd", 5000); }
+  } finally { _ltRmRetry(dir); }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0025 (#542): OCP_TRUST_LOOPBACK=0 warns at boot when AUTH_MODE=multi has no OCP_ADMIN_KEY or AUTH_MODE=none", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  try {
+    const boot1 = await ltBootFresh(
+      { CLAUDE_BIN: fake, CLAUDE_AUTH_MODE: "multi", OCP_TRUST_LOOPBACK: "0", OCP_ADMIN_KEY: "" }, dir);
+    try {
+      assert.ok(await ltWait(() => boot1.buf.err.includes("OCP_TRUST_LOOPBACK=0 with AUTH_MODE=multi and no OCP_ADMIN_KEY")
+                                && boot1.buf.out.includes("Loopback trust: disabled"), 5000),
+        `missing boot warning for multi + OCP_TRUST_LOOPBACK=0 without OCP_ADMIN_KEY — ${ltDiag(boot1.buf)}`);
+    } finally { boot1.child.kill("SIGKILL"); await ltDrain(() => boot1.buf.closed, "adr25-warn-multi", 5000); }
+
+    const boot2 = await ltBootFresh(
+      { CLAUDE_BIN: fake, CLAUDE_AUTH_MODE: "none", OCP_TRUST_LOOPBACK: "0" }, dir);
+    try {
+      assert.ok(await ltWait(() => boot2.buf.err.includes("OCP_TRUST_LOOPBACK=0 is set but AUTH_MODE is 'none'")
+                                && boot2.buf.out.includes("Loopback trust: disabled"), 5000),
+        `missing boot warning for none + OCP_TRUST_LOOPBACK=0 — ${ltDiag(boot2.buf)}`);
+    } finally { boot2.child.kill("SIGKILL"); await ltDrain(() => boot2.buf.closed, "adr25-warn-none", 5000); }
+  } finally { _ltRmRetry(dir); }
+});
+
+// ── ADR 0026 (#544): open-LAN boot gate & OCP_ALLOW_OPEN_LAN=1 ──────────────────────────────
+test("ADR 0026 (#544): openLanSafetyError refuses non-loopback open-auth configs with tools granted and allows safe/opted-in ones", () => {
+  const base = {
+    bindAddress: "0.0.0.0",
+    loopbackBind: false,
+    authMode: "none",
+    hasSharedKey: false,
+    toolsGranted: true,
+    tuiMode: false,
+    allowOpenLan: false,
+  };
+  const errNone = openLanSafetyError(base);
+  assert.ok(typeof errNone === "string" && errNone.includes("0.0.0.0") && errNone.includes("CLAUDE_AUTH_MODE=none") && errNone.includes("OCP_ALLOW_OPEN_LAN=1"),
+    `expected fatal open-LAN message for none, got: ${errNone}`);
+
+  const errSharedNoKey = openLanSafetyError({ ...base, authMode: "shared", hasSharedKey: false });
+  assert.ok(typeof errSharedNoKey === "string" && errSharedNoKey.includes("CLAUDE_AUTH_MODE=shared with no PROXY_API_KEY"),
+    `expected fatal message naming shared-without-key, got: ${errSharedNoKey}`);
+
+  const errTypo = openLanSafetyError({ ...base, authMode: "mulit" });
+  assert.ok(typeof errTypo === "string" && errTypo.includes("CLAUDE_AUTH_MODE=mulit"),
+    `unrecognised authMode must fail closed on non-loopback, got: ${errTypo}`);
+
+  // Safe / opted-in controls:
+  assert.equal(openLanSafetyError({ ...base, loopbackBind: true, bindAddress: "127.0.0.1" }), null, "loopback bind must be allowed");
+  assert.equal(openLanSafetyError({ ...base, authMode: "multi", toolsGranted: false }), null, "multi mode (tools emptied) must be allowed");
+  assert.equal(openLanSafetyError({ ...base, authMode: "shared", hasSharedKey: true }), null, "shared with PROXY_API_KEY must be allowed");
+  assert.equal(openLanSafetyError({ ...base, allowOpenLan: true }), null, "OCP_ALLOW_OPEN_LAN=1 must open the gate");
+  assert.equal(openLanSafetyError({ ...base, tuiMode: true }), null, "TUI mode is governed by its own stricter OCP_TUI_ALLOW_LAN gate");
+});
+
+test("ADR 0026 (#544): resolveSetupAuthMode defaults non-loopback installs to multi and warns on non-multi LAN installs", () => {
+  assert.deepEqual(resolveSetupAuthMode([], "127.0.0.1"), { authMode: "none", defaultedForLan: false, lanWarning: null });
+  assert.deepEqual(resolveSetupAuthMode(["--bind", "0.0.0.0"], "0.0.0.0"), { authMode: "multi", defaultedForLan: true, lanWarning: null });
+  assert.deepEqual(resolveSetupAuthMode(["--bind", "0.0.0.0", "--auth-mode", "multi"], "0.0.0.0"), { authMode: "multi", defaultedForLan: false, lanWarning: null });
+  assert.deepEqual(resolveSetupAuthMode(["--bind", "0.0.0.0", "--auth-mode", "--dry-run"], "0.0.0.0"), { authMode: "multi", defaultedForLan: true, lanWarning: null });
+
+  const sharedLan = resolveSetupAuthMode(["--bind", "0.0.0.0", "--auth-mode", "shared"], "0.0.0.0");
+  assert.equal(sharedLan.authMode, "shared");
+  assert.equal(sharedLan.defaultedForLan, false);
+  assert.ok(typeof sharedLan.lanWarning === "string" && sharedLan.lanWarning.includes("PROXY_API_KEY"),
+    `non-loopback --auth-mode shared must warn that PROXY_API_KEY is not written to the service unit; got: ${sharedLan.lanWarning}`);
+
+  const noneLan = resolveSetupAuthMode(["--bind", "0.0.0.0", "--auth-mode", "none"], "0.0.0.0");
+  assert.equal(noneLan.authMode, "none");
+  assert.ok(typeof noneLan.lanWarning === "string" && noneLan.lanWarning.includes("OCP_ALLOW_OPEN_LAN=1"),
+    `non-loopback --auth-mode none must warn about OCP_ALLOW_OPEN_LAN=1; got: ${noneLan.lanWarning}`);
+
+  const typoLan = resolveSetupAuthMode(["--bind", "0.0.0.0", "--auth-mode", "mulit"], "0.0.0.0");
+  assert.equal(typoLan.authMode, "mulit");
+  assert.ok(typeof typoLan.lanWarning === "string" && typoLan.lanWarning.includes("mulit"),
+    `non-loopback unrecognised --auth-mode must warn; got: ${typoLan.lanWarning}`);
+
+  // Loopback controls stay warning-free even for explicit shared/none
+  assert.equal(resolveSetupAuthMode(["--auth-mode", "shared"], "127.0.0.1").lanWarning, null);
+  assert.equal(resolveSetupAuthMode(["--auth-mode", "none"], "127.0.0.1").lanWarning, null);
+});
+
+posixTest(WIN32_BASH_OCP, "ADR 0026 (#544): ocp lan steers operators to --auth-mode multi and documents OCP_ALLOW_OPEN_LAN=1", () => {
+  const r = _bwHarnessRun({ args: ["lan"] });
+  assert.ok(r.stdout.includes("--auth-mode multi"), `ocp lan must steer to --auth-mode multi; stdout=${JSON.stringify(r.stdout)}`);
+  assert.ok(r.stdout.includes("OCP_ALLOW_OPEN_LAN=1"), `ocp lan must mention OCP_ALLOW_OPEN_LAN=1; stdout=${JSON.stringify(r.stdout)}`);
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0026 (#544): non-loopback + AUTH_MODE=none refuses boot BEFORE listen()", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  const port = await ltFreePort();
+  const { child, buf } = ltBoot({
+    CLAUDE_BIND: LT_NONLOOPBACK_BIND,
+    CLAUDE_AUTH_MODE: "none",
+    CLAUDE_BIN: fake,
+    CLAUDE_PROXY_PORT: String(port),
+  }, dir);
+  try {
+    assert.ok(await ltWait(() => buf.closed || buf.spawnErr), `process never closed — ${ltDiag(buf)}`);
+    assert.ok(buf.err.length > 0, `expected stderr output — ${ltDiag(buf)}`);
+    assert.notEqual(buf.exit, 0, `open-LAN boot must exit non-zero — ${ltDiag(buf)}`);
+    assert.ok(/^FATAL: /m.test(buf.err), `expected FATAL line — ${ltDiag(buf)}`);
+    assert.ok(buf.err.includes(`non-loopback CLAUDE_BIND (${LT_NONLOOPBACK_BIND})`) && buf.err.includes("CLAUDE_AUTH_MODE=none") && buf.err.includes("OCP_ALLOW_OPEN_LAN=1"),
+      `expected ADR 0026 FATAL naming bind, auth mode, and opt-in — ${ltDiag(buf)}`);
+    assert.ok(!/EADDRNOTAVAIL/.test(buf.err), `gate must refuse before listen() — ${ltDiag(buf)}`);
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0026 (#544): non-loopback + AUTH_MODE=shared without PROXY_API_KEY refuses boot BEFORE listen()", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  const port = await ltFreePort();
+  const { child, buf } = ltBoot({
+    CLAUDE_BIND: LT_NONLOOPBACK_BIND,
+    CLAUDE_AUTH_MODE: "shared",
+    PROXY_API_KEY: "",
+    CLAUDE_BIN: fake,
+    CLAUDE_PROXY_PORT: String(port),
+  }, dir);
+  try {
+    assert.ok(await ltWait(() => buf.closed || buf.spawnErr), `process never closed — ${ltDiag(buf)}`);
+    assert.notEqual(buf.exit, 0, `shared-without-key LAN boot must exit non-zero — ${ltDiag(buf)}`);
+    assert.ok(buf.err.includes("CLAUDE_AUTH_MODE=shared with no PROXY_API_KEY") && buf.err.includes("OCP_ALLOW_OPEN_LAN=1"),
+      `expected ADR 0026 FATAL naming shared-without-key — ${ltDiag(buf)}`);
+    assert.ok(!/EADDRNOTAVAIL/.test(buf.err), `gate must refuse before listen() — ${ltDiag(buf)}`);
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0026 (#544): OCP_ALLOW_OPEN_LAN=1 clears the gate, warns, and reaches listen() (TEST-NET-1 EADDRNOTAVAIL)", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  const port = await ltFreePort();
+  const { child, buf } = ltBoot({
+    CLAUDE_BIND: LT_NONLOOPBACK_BIND,
+    CLAUDE_AUTH_MODE: "none",
+    OCP_ALLOW_OPEN_LAN: "1",
+    CLAUDE_BIN: fake,
+    CLAUDE_PROXY_PORT: String(port),
+  }, dir);
+  try {
+    assert.ok(await ltWait(() => /EADDRNOTAVAIL/.test(buf.err) || buf.out.includes("listening on") || buf.closed || buf.spawnErr),
+      `boot produced no bind attempt, no listener and no exit — ${ltDiag(buf)}`);
+    assert.ok(await ltWait(() => buf.closed || buf.spawnErr, 20000), `bind failure must terminate child — ${ltDiag(buf)}`);
+    assert.ok(!buf.out.includes("listening on"), `${LT_NONLOOPBACK_BIND} must not bind on this host — ${ltDiag(buf)}`);
+    assert.ok(/EADDRNOTAVAIL/.test(buf.err), `OCP_ALLOW_OPEN_LAN=1 must clear the gate and reach listen() — ${ltDiag(buf)}`);
+    assert.ok(!buf.err.includes("FATAL: non-loopback CLAUDE_BIND"), `must not hit the open-LAN FATAL gate — ${ltDiag(buf)}`);
+    assert.ok(buf.err.includes("WARNING: OCP_ALLOW_OPEN_LAN=1"), `expected boot warning when OCP_ALLOW_OPEN_LAN=1 bypasses the gate — ${ltDiag(buf)}`);
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0026 (#544) controls: AUTH_MODE=multi and AUTH_MODE=shared+PROXY_API_KEY clear the open-LAN gate", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  const cases = [
+    { label: "multi", env: { CLAUDE_AUTH_MODE: "multi" } },
+    { label: "shared-with-key", env: { CLAUDE_AUTH_MODE: "shared", PROXY_API_KEY: "lan-secret-544" } },
+  ];
+  try {
+    for (const c of cases) {
+      const port = await ltFreePort();
+      const { child, buf } = ltBoot({
+        CLAUDE_BIND: LT_NONLOOPBACK_BIND,
+        CLAUDE_BIN: fake,
+        CLAUDE_PROXY_PORT: String(port),
+        ...c.env,
+      }, dir);
+      try {
+        assert.ok(await ltWait(() => /EADDRNOTAVAIL/.test(buf.err) || buf.out.includes("listening on") || buf.closed || buf.spawnErr),
+          `[${c.label}] boot produced no bind attempt or exit — ${ltDiag(buf)}`);
+        assert.ok(await ltWait(() => buf.closed || buf.spawnErr, 20000), `[${c.label}] bind failure must terminate child — ${ltDiag(buf)}`);
+        assert.ok(!buf.out.includes("listening on"), `[${c.label}] ${LT_NONLOOPBACK_BIND} must not bind — ${ltDiag(buf)}`);
+        assert.ok(/EADDRNOTAVAIL/.test(buf.err), `[${c.label}] authenticated LAN config must clear the gate and reach listen() — ${ltDiag(buf)}`);
+        assert.ok(!buf.err.includes("FATAL: non-loopback CLAUDE_BIND"), `[${c.label}] must not hit the open-LAN gate — ${ltDiag(buf)}`);
+      } finally {
+        child.kill("SIGKILL");
+        await ltDrain(() => buf.closed, `adr26-ctrl-${c.label}`, 5000);
+      }
+    }
+  } finally { _ltRmRetry(dir); }
+});
+
+// ── ADR 0027 (#543): key identity, privilege separation & unambiguous addressing ──────────────
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0027 (#543): pre-existing DB key named 'admin' is NOT admin; isAdmin and isAnonCaller use auth flags", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  const adminKey = "super-admin-543";
+  const anonKey = "pub-anon-543";
+  const { child, port, buf } = await ltBootFresh({
+    CLAUDE_AUTH_MODE: "multi",
+    OCP_TRUST_LOOPBACK: "0",
+    OCP_ADMIN_KEY: adminKey,
+    PROXY_ANONYMOUS_KEY: anonKey,
+    CLAUDE_BIN: fake,
+  }, dir);
+  let seedAdminToken, seedAnonToken;
+  try {
+    assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.closed), `server never booted — ${ltDiag(buf)}`);
+    // Create two valid keys via API, then rename them in SQLite to simulate a pre-upgrade DB
+    // containing legacy keys literally named "admin" and "anonymous".
+    const c1 = await fetch(`http://127.0.0.1:${port}/api/keys`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "seed-admin-543" }),
+    });
+    assert.equal(c1.status, 201);
+    const k1 = await c1.json();
+    seedAdminToken = k1.key;
+
+    const c2 = await fetch(`http://127.0.0.1:${port}/api/keys`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "seed-anon-543" }),
+    });
+    assert.equal(c2.status, 201);
+    const k2 = await c2.json();
+    seedAnonToken = k2.key;
+
+    const rawDb = new DatabaseSync(join(dir, "ocp.db"));
+    try {
+      rawDb.prepare("UPDATE api_keys SET name = 'admin' WHERE id = ?").run(k1.id);
+      rawDb.prepare("UPDATE api_keys SET name = 'anonymous' WHERE id = ?").run(k2.id);
+    } finally { rawDb.close(); }
+
+    // 1. DB key named "admin" MUST be refused 403 on admin endpoints and denied full usage scope.
+    for (const [method, path, body] of [
+      ["GET", "/api/keys", null],
+      ["GET", "/logs", null],
+      ["PATCH", "/settings", JSON.stringify({ timeout: 600000 })],
+    ]) {
+      const r = await fetch(`http://127.0.0.1:${port}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${seedAdminToken}`,
+          ...(body ? { "Content-Type": "application/json" } : {}),
+        },
+        ...(body ? { body } : {}),
+      });
+      assert.equal(r.status, 403, `DB key named 'admin' must receive 403 on ${method} ${path}, got ${r.status}`);
+    }
+    const uFakeAdmin = await fetch(`http://127.0.0.1:${port}/api/usage?all=true`, {
+      headers: { Authorization: `Bearer ${seedAdminToken}` },
+    });
+    assert.equal(uFakeAdmin.status, 200);
+    assert.equal((await uFakeAdmin.json()).scope.all, false, "DB key named 'admin' must not receive full usage scope");
+
+    // 2. Positive control: real OCP_ADMIN_KEY succeeds with 200 and full usage scope.
+    const rRealKeys = await fetch(`http://127.0.0.1:${port}/api/keys`, {
+      headers: { Authorization: `Bearer ${adminKey}` },
+    });
+    assert.equal(rRealKeys.status, 200, "real OCP_ADMIN_KEY must receive 200 on GET /api/keys");
+    const uRealAdmin = await fetch(`http://127.0.0.1:${port}/api/usage?all=true`, {
+      headers: { Authorization: `Bearer ${adminKey}` },
+    });
+    assert.equal(uRealAdmin.status, 200);
+    assert.equal((await uRealAdmin.json()).scope.all, true, "real OCP_ADMIN_KEY must receive full usage scope");
+  } finally {
+    child.kill("SIGKILL");
+    await ltDrain(() => buf.closed, "adr27-priv-sep-1", 5000);
+  }
+
+  // 3. Second boot on same DB with trusted loopback (isAdmin=true): proves /api/usage's
+  //    isAnonCaller checks the auth-branch boolean rather than callerName === "anonymous".
+  const boot2 = await ltBootFresh({
+    CLAUDE_AUTH_MODE: "multi",
+    OCP_TRUST_LOOPBACK: "1",
+    OCP_ADMIN_KEY: adminKey,
+    PROXY_ANONYMOUS_KEY: anonKey,
+    CLAUDE_BIN: fake,
+  }, dir);
+  try {
+    assert.ok(await ltWait(() => boot2.buf.out.includes("listening on") || boot2.buf.closed), `boot2 failed — ${ltDiag(boot2.buf)}`);
+    const uRealAnon = await fetch(`http://127.0.0.1:${boot2.port}/api/usage?all=true`, {
+      headers: { Authorization: `Bearer ${anonKey}` },
+    });
+    assert.equal(uRealAnon.status, 200);
+    assert.equal((await uRealAnon.json()).scope.all, false, "real PROXY_ANONYMOUS_KEY must be blocked from ?all=true");
+
+    const uDbNamedAnon = await fetch(`http://127.0.0.1:${boot2.port}/api/usage?all=true`, {
+      headers: { Authorization: `Bearer ${seedAnonToken}` },
+    });
+    assert.equal(uDbNamedAnon.status, 200);
+    assert.equal((await uDbNamedAnon.json()).scope.all, true,
+      "DB key named 'anonymous' on trusted loopback must NOT be misclassified as isAnonCaller by name");
+  } finally {
+    boot2.child.kill("SIGKILL");
+    await ltDrain(() => boot2.buf.closed, "adr27-priv-sep-2", 5000);
+    _ltRmRetry(dir);
+  }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0027 (#543): POST /api/keys rejects reserved synthetic names (400) and allows normal names (201)", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  const { child, port, buf } = await ltBootFresh({ CLAUDE_AUTH_MODE: "multi", CLAUDE_BIN: fake }, dir);
+  try {
+    assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.closed), `server never booted — ${ltDiag(buf)}`);
+    for (const badName of ["admin", "Admin", " admin ", "anonymous", "local", "remote", "shared"]) {
+      const r = await fetch(`http://127.0.0.1:${port}/api/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: badName }),
+      });
+      assert.equal(r.status, 400, `POST /api/keys with reserved name ${JSON.stringify(badName)} must return 400, got ${r.status}`);
+      const j = await r.json();
+      assert.ok(j.error?.message?.includes("reserved"), `expected 'reserved' in error message for ${badName}, got ${JSON.stringify(j)}`);
+    }
+    const listEmpty = await (await fetch(`http://127.0.0.1:${port}/api/keys`)).json();
+    assert.equal(listEmpty.keys.length, 0, "reserved-name rejections must mint zero keys");
+
+    // Positive control
+    const ok = await fetch(`http://127.0.0.1:${port}/api/keys`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "admin-laptop" }),
+    });
+    assert.equal(ok.status, 201, "non-reserved name 'admin-laptop' must succeed with 201");
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "ADR 0027 (#543): DELETE/PATCH/GET /api/keys/:x return 409 on duplicate names or id/name collision, and PATCH rejects revoked keys (404)", async () => {
+  const dir = ltMkdir(); const fake = ltFake(dir);
+  const { child, port, buf } = await ltBootFresh({ CLAUDE_AUTH_MODE: "multi", CLAUDE_BIN: fake }, dir);
+  try {
+    assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.closed), `server never booted — ${ltDiag(buf)}`);
+    const postKey = async (name) => {
+      const r = await fetch(`http://127.0.0.1:${port}/api/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      assert.equal(r.status, 201);
+      return r.json();
+    };
+
+    // Duplicate active names: DELETE, PATCH quota, GET quota must all return 409
+    const t1 = await postKey("team");
+    const t2 = await postKey("team");
+    const delDup = await fetch(`http://127.0.0.1:${port}/api/keys/team`, { method: "DELETE" });
+    assert.equal(delDup.status, 409, `DELETE duplicate name must return 409, got ${delDup.status}`);
+    const patchDup = await fetch(`http://127.0.0.1:${port}/api/keys/team/quota`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ daily: 5 }),
+    });
+    assert.equal(patchDup.status, 409, `PATCH quota duplicate name must return 409, got ${patchDup.status}`);
+    const getDup = await fetch(`http://127.0.0.1:${port}/api/keys/team/quota`);
+    assert.equal(getDup.status, 409, `GET quota duplicate name must return 409, got ${getDup.status}`);
+
+    // Neither row was revoked; revoking by unique numeric id revokes ONLY t1
+    const delId1 = await fetch(`http://127.0.0.1:${port}/api/keys/${t1.id}`, { method: "DELETE" });
+    assert.equal(delId1.status, 200);
+    assert.equal((await delId1.json()).revoked, true);
+
+    // PATCH quota on now-revoked t1 must return 404 (revoked = 0 filter),
+    // while GET quota still resolves the unambiguous revoked row (200) for historical usage.
+    const patchRevoked = await fetch(`http://127.0.0.1:${port}/api/keys/${t1.id}/quota`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ daily: 10 }),
+    });
+    assert.equal(patchRevoked.status, 404, `PATCH quota on revoked key must return 404, got ${patchRevoked.status}`);
+    const getRevoked = await fetch(`http://127.0.0.1:${port}/api/keys/${t1.id}/quota`);
+    assert.equal(getRevoked.status, 200, `GET quota on unambiguous revoked id must return 200, got ${getRevoked.status}`);
+    assert.equal((await getRevoked.json()).keyId, t1.id, "GET quota on revoked id must return historical keyId");
+
+    // Now only t2 is active for "team", so DELETE /api/keys/team is unambiguous
+    const delLastTeam = await fetch(`http://127.0.0.1:${port}/api/keys/team`, { method: "DELETE" });
+    assert.equal(delLastTeam.status, 200);
+    assert.equal((await delLastTeam.json()).revoked, true);
+
+    // ID / name namespace collision: keyA (id = N) + keyB (name = String(N))
+    const kA = await postKey("guest-a");
+    const kB = await postKey(String(kA.id));
+    const delCollision = await fetch(`http://127.0.0.1:${port}/api/keys/${kA.id}`, { method: "DELETE" });
+    assert.equal(delCollision.status, 409, `DELETE colliding id/name must return 409, got ${delCollision.status}`);
+    // Revoke kB by its own unambiguous id, then kA becomes unambiguous
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/keys/${kB.id}`, { method: "DELETE" })).status, 200);
+    const delA = await fetch(`http://127.0.0.1:${port}/api/keys/${kA.id}`, { method: "DELETE" });
+    assert.equal(delA.status, 200);
+    assert.equal((await delA.json()).revoked, true);
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
+testAsync("ADR 0027 (#543): dashboard.html revokes by numeric k.id (not k.name) and keeps admin panel hidden on 403", async () => {
+  const html = _ltRead(join(import.meta.dirname, "dashboard.html"), "utf8");
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, "dashboard.html must contain an inline <script>");
+
+  const makeHarness = (keysPayload) => {
+    const fetchCalls = [];
+    const elements = {
+      "key-mgmt-section": { style: { display: "none" } },
+      "usage-scope-toggle": { style: { display: "none" } },
+      "refresh-indicator": { textContent: "" },
+      "status-cards": { innerHTML: "" },
+      "plan-cards": { innerHTML: "" },
+      "usage-show-all": { checked: false, addEventListener() {} },
+      "new-key-name": { value: "" },
+    };
+    const buttons = [];
+    const tbody = {
+      _html: "",
+      set innerHTML(v) {
+        this._html = v;
+        buttons.length = 0;
+        for (const m of v.matchAll(/<button[^>]*data-revoke-id="([^"]*)"[^>]*data-revoke-name="([^"]*)"/g)) {
+          const attrs = { "data-revoke-id": m[1], "data-revoke-name": m[2] };
+          const handlers = [];
+          buttons.push({
+            getAttribute: (k) => attrs[k] ?? null,
+            addEventListener: (ev, fn) => { if (ev === "click") handlers.push(fn); },
+            click: () => handlers.map((fn) => fn()),
+          });
+        }
+      },
+      get innerHTML() { return this._html; },
+      querySelectorAll: (sel) => (sel === "button[data-revoke-id]" ? buttons : []),
+    };
+    const ctx = {
+      location: { origin: "http://127.0.0.1:3456", search: "" },
+      URLSearchParams,
+      localStorage: { getItem: () => null, setItem() {} },
+      history: { replaceState() {} },
+      document: {
+        getElementById: (id) => elements[id] || { style: {}, innerHTML: "", textContent: "", value: "" },
+        querySelector: (sel) => (sel === "#keys-table tbody" ? tbody : { innerHTML: "" }),
+      },
+      fetch: async (url, opts = {}) => {
+        fetchCalls.push({ url, method: opts.method || "GET" });
+        if (url.endsWith("/api/keys")) return { status: keysPayload.status, json: async () => keysPayload.body };
+        if (url.includes("/api/keys/") && opts.method === "DELETE") return { status: 200, json: async () => ({ revoked: true }) };
+        return { status: 200, json: async () => ({}) };
+      },
+      confirm: () => true,
+      alert: () => {},
+      prompt: () => null,
+      setInterval: () => 0,
+      console: { warn() {}, error() {}, log() {} },
+    };
+    ctx.window = ctx;
+    vm.runInNewContext(scriptMatch[1], ctx);
+    return { ctx, elements, buttons, fetchCalls };
+  };
+
+  // Case 1: admin receives keys -> clicking Revoke sends DELETE /api/keys/42, NOT /api/keys/team
+  const h1 = makeHarness({ status: 200, body: { keys: [{ id: 42, name: "team", keyPreview: "ocp_aaaa...1111", created_at: "2026-11-26", revoked: 0 }] } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h1.elements["key-mgmt-section"].style.display, "", "admin must see key-mgmt-section");
+  assert.equal(h1.buttons.length, 1, "expected 1 revoke button");
+  await Promise.all(h1.buttons[0].click());
+  const delCall = h1.fetchCalls.find((c) => c.method === "DELETE");
+  assert.ok(delCall, "clicking Revoke must issue a DELETE request");
+  assert.ok(delCall.url.endsWith("/api/keys/42"), `Revoke must target numeric k.id (42), not k.name; got ${delCall.url}`);
+
+  // Case 2: non-admin receives 403 -> key-mgmt-section stays hidden
+  const h2 = makeHarness({ status: 403, body: { error: "Admin access required" } });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h2.elements["key-mgmt-section"].style.display, "none", "non-admin 403 must keep key-mgmt-section hidden");
+});
+
 // ── ADR 0020 unit level: the decision, without a socket ───────────────────────────────────
 //
 // The live-server tests above prove the gate is WIRED. These prove it DECIDES correctly across a
@@ -33441,4 +34746,151 @@ test("deriveEnginesRange REFUSES a malformed table instead of emitting an empty 
   assert.equal(deriveEnginesRange([{ major: 22, minor: 13 }, { major: 23, minor: 4 }, { major: 26, minor: 2 }]),
     ">=22.13.0 <23.0.0 || >=23.4.0 <26.0.0 || >=26.2.0");
   assert.equal(deriveEnginesRange([{ major: 24, minor: 0 }]), ">=24.0.0", "a single row has no upper bound");
+});
+
+// ── #545: API keys hashed at rest + legacy plaintext migration ──────────────────────────────
+posixLtTest(WIN32_SH_CLAUDE, "integration (#545): legacy plaintext ocp.db migrates atomically on boot, scrubs disk bytes, and is idempotent", async () => {
+  const dir = ltMkdir();
+  try {
+    const fake = ltFake(dir);
+    const legacyDbPath = join(dir, "ocp.db");
+    const rawLegacy = "ocp_legacyActive545Key_1234567890abcd";
+    const rawRevoked = "ocp_revokedLegacy545Key_0987654321wxyz";
+    const expectedLegacyPreview = rawLegacy.slice(0, 8) + "..." + rawLegacy.slice(-4);
+    const expectedRevokedPreview = rawRevoked.slice(0, 8) + "..." + rawRevoked.slice(-4);
+    const expectedLegacyHash = hashApiKey(rawLegacy);
+    const expectedRevokedHash = hashApiKey(rawRevoked);
+
+    // Pre-create a legacy pre-#545 ocp.db WITHOUT a key_preview column.
+    const preDb = new DatabaseSync(legacyDbPath);
+    try {
+      preDb.exec("PRAGMA journal_mode = WAL");
+      preDb.exec(`
+        CREATE TABLE api_keys (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          key TEXT UNIQUE NOT NULL,
+          name TEXT NOT NULL,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          revoked INTEGER NOT NULL DEFAULT 0,
+          quota_daily INTEGER DEFAULT NULL,
+          quota_weekly INTEGER DEFAULT NULL,
+          quota_monthly INTEGER DEFAULT NULL
+        );
+      `);
+      preDb.prepare("INSERT INTO api_keys (key, name, revoked) VALUES (?, ?, 0)").run(rawLegacy, "legacy-active-545");
+      preDb.prepare("INSERT INTO api_keys (key, name, revoked) VALUES (?, ?, 1)").run(rawRevoked, "legacy-revoked-545");
+    } finally { preDb.close(); }
+
+    // Premise: pre-migration database file on disk holds the plaintext keys.
+    const preBytes = _ltRead(legacyDbPath);
+    assert.ok(preBytes.includes(rawLegacy), "premise: pre-migration ocp.db must contain rawLegacy plaintext bytes");
+    assert.ok(preBytes.includes(rawRevoked), "premise: pre-migration ocp.db must contain rawRevoked plaintext bytes");
+
+    const adminKey = "admin-545";
+    const env = {
+      CLAUDE_AUTH_MODE: "multi",
+      OCP_TRUST_LOOPBACK: "0",
+      OCP_ADMIN_KEY: adminKey,
+      CLAUDE_BIN: fake,
+    };
+
+    const boot1 = await ltBootFresh(env, dir);
+    try {
+      assert.ok(await ltWait(() => boot1.buf.out.includes("listening on") || boot1.buf.closed), `boot1 failed — ${ltDiag(boot1.buf)}`);
+
+      // (a) Active legacy plaintext key authenticates (200) — triggers getDb() migration.
+      const rActive = await fetch(`http://127.0.0.1:${boot1.port}/v1/models`, {
+        headers: { Authorization: `Bearer ${rawLegacy}` },
+      });
+      assert.equal(rActive.status, 200, `Bearer <rawLegacy> must return 200, got ${rActive.status}`);
+
+      // Verify stored hash in ocp.db matches hashApiKey(raw) for both active and revoked rows.
+      const checkDb = new DatabaseSync(legacyDbPath, { readOnly: true });
+      let activeRow, revokedRow;
+      try {
+        const rows = checkDb.prepare("SELECT id, key, key_preview, name, revoked FROM api_keys ORDER BY id").all();
+        assert.equal(rows.length, 2);
+        activeRow = rows.find((r) => r.name === "legacy-active-545");
+        revokedRow = rows.find((r) => r.name === "legacy-revoked-545");
+      } finally { checkDb.close(); }
+      assert.equal(activeRow.key, expectedLegacyHash);
+      assert.equal(revokedRow.key, expectedRevokedHash);
+
+      // (b) Passing stored sha256:<hex> digest directly as Bearer MUST return 401.
+      const rHash = await fetch(`http://127.0.0.1:${boot1.port}/v1/models`, {
+        headers: { Authorization: `Bearer ${activeRow.key}` },
+      });
+      assert.equal(rHash.status, 401, `Bearer <storedSha256Hash> must return 401, got ${rHash.status}`);
+
+      // (c) Revoked migrated key MUST remain rejected with 401.
+      const rRevoked = await fetch(`http://127.0.0.1:${boot1.port}/v1/models`, {
+        headers: { Authorization: `Bearer ${rawRevoked}` },
+      });
+      assert.equal(rRevoked.status, 401, `Bearer <rawRevoked> must return 401, got ${rRevoked.status}`);
+
+      // (d) GET /api/keys (as admin) returns exact original keyPreview for both active and revoked rows.
+      const rKeys = await fetch(`http://127.0.0.1:${boot1.port}/api/keys`, {
+        headers: { Authorization: `Bearer ${adminKey}` },
+      });
+      assert.equal(rKeys.status, 200, `GET /api/keys as admin must return 200, got ${rKeys.status}`);
+      const { keys } = await rKeys.json();
+      const kActive = keys.find((k) => k.name === "legacy-active-545");
+      const kRevoked = keys.find((k) => k.name === "legacy-revoked-545");
+      assert.ok(kActive && kRevoked, "both migrated active and revoked keys must appear in GET /api/keys");
+      assert.equal(kActive.keyPreview, expectedLegacyPreview);
+      assert.equal(kRevoked.keyPreview, expectedRevokedPreview);
+      assert.equal(kActive.revoked, 0);
+      assert.equal(kRevoked.revoked, 1);
+
+      // (e) Raw bytes of ocp.db (and ocp.db-wal if present) contain NEITHER plaintext key.
+      const dbBytes = _ltRead(legacyDbPath);
+      assert.equal(dbBytes.includes(rawLegacy), false, "ocp.db must not retain rawLegacy plaintext bytes after migration");
+      assert.equal(dbBytes.includes(rawRevoked), false, "ocp.db must not retain rawRevoked plaintext bytes after migration");
+      const walPath = `${legacyDbPath}-wal`;
+      if (_ltExists(walPath)) {
+        const walBytes = _ltRead(walPath);
+        assert.equal(walBytes.includes(rawLegacy), false, "ocp.db-wal must not retain rawLegacy plaintext bytes after migration");
+        assert.equal(walBytes.includes(rawRevoked), false, "ocp.db-wal must not retain rawRevoked plaintext bytes after migration");
+      }
+      assert.equal(_ltStat(legacyDbPath).mode & 0o777, 0o600, "migrated ocp.db must keep 0600 mode");
+    } finally {
+      boot1.child.kill("SIGKILL");
+      await ltDrain(() => boot1.buf.closed, "hash-545-boot1", 5000);
+    }
+
+    // (f) Second boot against the migrated DB is idempotent.
+    const boot2 = await ltBootFresh(env, dir);
+    try {
+      assert.ok(await ltWait(() => boot2.buf.out.includes("listening on") || boot2.buf.closed), `boot2 failed — ${ltDiag(boot2.buf)}`);
+
+      const rActive2 = await fetch(`http://127.0.0.1:${boot2.port}/v1/models`, {
+        headers: { Authorization: `Bearer ${rawLegacy}` },
+      });
+      assert.equal(rActive2.status, 200, "second boot must continue accepting rawLegacy");
+
+      const rKeys2 = await fetch(`http://127.0.0.1:${boot2.port}/api/keys`, {
+        headers: { Authorization: `Bearer ${adminKey}` },
+      });
+      assert.equal(rKeys2.status, 200);
+      const { keys: keys2 } = await rKeys2.json();
+      assert.equal(keys2.find((k) => k.name === "legacy-active-545")?.keyPreview, expectedLegacyPreview);
+      assert.equal(keys2.find((k) => k.name === "legacy-revoked-545")?.keyPreview, expectedRevokedPreview);
+
+      const checkDb2 = new DatabaseSync(legacyDbPath, { readOnly: true });
+      try {
+        const rows2 = checkDb2.prepare("SELECT key, name FROM api_keys").all();
+        assert.equal(rows2.find((r) => r.name === "legacy-active-545")?.key, expectedLegacyHash,
+          "second boot must not re-hash migrated active key");
+        assert.equal(rows2.find((r) => r.name === "legacy-revoked-545")?.key, expectedRevokedHash,
+          "second boot must not re-hash migrated revoked key");
+      } finally { checkDb2.close(); }
+
+      const dbBytes2 = _ltRead(legacyDbPath);
+      assert.equal(dbBytes2.includes(rawLegacy), false);
+      assert.equal(dbBytes2.includes(rawRevoked), false);
+    } finally {
+      boot2.child.kill("SIGKILL");
+      await ltDrain(() => boot2.buf.closed, "hash-545-boot2", 5000);
+    }
+  } finally { _ltRmRetry(dir); }
 });
