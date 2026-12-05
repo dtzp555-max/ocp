@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v3.45.0 — 2026-12-05
+
 ### Added
 
 - **`OCP_REQUIRE_KEY=1`** ([ADR 0028](docs/adr/0028-require-key.md), #547): in `multi` mode, a non-loopback request with no `Bearer` token receives `401` instead of being admitted as `anonymous` (pair with `OCP_TRUST_LOOPBACK=0` from [ADR 0025](docs/adr/0025-trust-loopback.md) and `OCP_ADMIN_KEY` when fronting OCP with a same-host reverse proxy, since loopback connections from `127.0.0.1` otherwise bypass auth via `isTrustedLocal`). Off by default, so LAN zero-config setups are unchanged. Valid, admin and `PROXY_ANONYMOUS_KEY` tokens and default trusted loopback callers are unchanged. The boot banner now says in multi mode whether keyless requests are admitted or refused. Class Hybrid, ADR 0006 route (b); no B.2 response key-set change.
