@@ -34894,3 +34894,212 @@ posixLtTest(WIN32_SH_CLAUDE, "integration (#545): legacy plaintext ocp.db migrat
     }
   } finally { _ltRmRetry(dir); }
 });
+
+// ── Web tools over MCP (ADR 0029) ────────────────────────────────────────────────────────────────
+// The boundary under test: the long-lived `claude mcp serve` child receives ONLY tools/call for
+// WebSearch/WebFetch, with arguments rebuilt from validated fields; every other client input is
+// refused before it. The fake child records every message it gets, so the integration tests can
+// assert on what reached it, not only on what the client saw.
+import { PassThrough as WtPassThrough } from "node:stream";
+import { parseWebTools as wtParse, WEB_TOOLS as WT, handleMcpPost as wtPost, CliMcpChild as WtChild, shapeResult as wtShape, MAX_RESULT_CHARS as WT_MAX } from "./lib/web-tools.mjs";
+
+test("ADR 0029: parseWebTools maps CLI names to MCP tools and refuses unknown names", () => {
+  assert.deepEqual([...wtParse(undefined)], []);
+  assert.deepEqual([...wtParse(" ")], []);
+  assert.deepEqual([...wtParse("WebSearch, WebFetch")].sort(), ["web_fetch", "web_search"]);
+  assert.throws(() => wtParse("Bash"), /unknown tool "Bash"/);
+  assert.throws(() => wtParse("WebSearch,Read"), /unknown tool "Read"/);
+  assert.throws(() => wtParse("websearch"), /unknown tool/, "names are exact: a lowercase typo must not pass");
+});
+
+test("ADR 0029: argument validation rebuilds only named fields and refuses the rest", () => {
+  const s = WT.web_search.build, f = WT.web_fetch.build;
+  assert.deepEqual(s({ query: "  kubernetes  " }), { query: "kubernetes" });
+  assert.deepEqual(s({ query: "x y", allowed_domains: ["kubernetes.io"] }), { query: "x y", allowed_domains: ["kubernetes.io"] });
+  assert.match(s({ query: "ok", extra: 1 }), /unknown argument: extra/);
+  assert.match(s({ query: "a" }), /at least 2/);
+  assert.match(s({ query: 5 }), /must be a string/);
+  assert.match(s({ query: "ok", allowed_domains: ["a.io"], blocked_domains: ["b.io"] }), /not both/);
+  assert.match(s({ query: "ok", allowed_domains: ["bad domain"] }), /invalid domain/);
+  assert.match(s({ query: "ok", blocked_domains: Array(21).fill("a.io") }), /at most 20/);
+  assert.deepEqual(f({ url: "https://example.org/a", prompt: " what? " }), { url: "https://example.org/a", prompt: "what?" });
+  assert.match(f({ url: "file:///etc/passwd", prompt: "x" }), /http or https/);
+  assert.match(f({ url: "https://u:p@example.org/", prompt: "x" }), /credentials/);
+  assert.match(f({ url: "not a url at all", prompt: "x" }), /valid URL/);
+  assert.match(f({ url: "https://example.org/", prompt: "x", headers: {} }), /unknown argument: headers/);
+  assert.match(f({ url: "https://example.org/" }), /prompt must be a string/);
+});
+
+test("ADR 0029: shapeResult keeps text only and caps it", () => {
+  assert.deepEqual(wtShape({ content: [{ type: "text", text: "a" }, { type: "image", data: "x" }, { type: "text", text: "b" }] }), { content: [{ type: "text", text: "a\nb" }] });
+  const big = wtShape({ content: [{ type: "text", text: "x".repeat(WT_MAX + 10) }] });
+  assert.ok(big.content[0].text.length < WT_MAX + 100 && big.content[0].text.endsWith(`[truncated by OCP at ${WT_MAX} characters]`));
+  assert.equal(wtShape({ content: [], isError: true }).isError, true);
+});
+
+testAsync("ADR 0029: handleMcpPost speaks stateless MCP and calls the child only with a fixed name and rebuilt arguments", async () => {
+  const calls = [];
+  const child = { call: async (name, args) => { calls.push([name, args]); return { jsonrpc: "2.0", id: 9, result: { content: [{ type: "text", text: "ok:" + name }] } }; } };
+  const enabled = wtParse("WebSearch");
+  const post = (m) => wtPost(JSON.stringify(m), { enabled, child, version: "9.9.9" });
+  const init = await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26" } });
+  assert.equal(init.body.result.protocolVersion, "2025-03-26");
+  assert.equal(init.body.result.serverInfo.name, "ocp-web-tools");
+  assert.equal(init.body.result.instructions, undefined, "no instructions text: it would go into every client session");
+  assert.equal((await post({ jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "1999-01-01" } })).body.result.protocolVersion, "2025-06-18");
+  assert.deepEqual(await post({ jsonrpc: "2.0", method: "notifications/initialized" }), { status: 202, body: null });
+  const list = await post({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+  assert.deepEqual(list.body.result.tools.map((t) => t.name), ["web_search"], "only the enabled tool is listed");
+  assert.equal((await post({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "web_fetch", arguments: { url: "https://a.io", prompt: "x" } } })).body.error.code, -32602, "a disabled tool is unknown");
+  assert.equal((await post({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "WebSearch", arguments: { query: "xx" } } })).body.error.code, -32602, "the CLI name is not an MCP tool name");
+  assert.equal((await post({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "Bash", arguments: { command: "id" } } })).body.error.code, -32602);
+  assert.equal((await post({ jsonrpc: "2.0", id: 7, method: "resources/list" })).body.error.code, -32601);
+  assert.equal((await post({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "web_search", arguments: { query: "xx", nope: 1 } } })).body.error.code, -32602);
+  assert.equal(calls.length, 0, "nothing reached the child yet");
+  const ok = await post({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "web_search", arguments: { query: " find me " } } });
+  assert.deepEqual(ok.body.result, { content: [{ type: "text", text: "ok:WebSearch" }] });
+  assert.deepEqual(calls, [["WebSearch", { query: "find me" }]]);
+  assert.equal((await wtPost("{not json", { enabled, child })).body.error.code, -32700);
+  assert.equal((await wtPost("[]", { enabled, child })).body.error.code, -32600);
+  const failing = { call: async () => { throw new Error("boom"); } };
+  const err = await wtPost(JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "web_search", arguments: { query: "xx" } } }), { enabled, child: failing });
+  assert.equal(err.body.result.isError, true);
+  assert.match(err.body.result.content[0].text, /boom/);
+});
+
+function wtFakeProc() {
+  const proc = new EventEmitter();
+  proc.stdin = new WtPassThrough(); proc.stdout = new WtPassThrough(); proc.stderr = new WtPassThrough();
+  proc.killed = false; proc.kill = () => { proc.killed = true; proc.emit("exit", null, "SIGTERM"); };
+  proc.seen = [];
+  let buf = "";
+  proc.stdin.setEncoding("utf8");
+  proc.stdin.on("data", (d) => {
+    buf += d; let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1); proc.seen.push(m);
+      if (m.method === "initialize") proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-06-18" } }) + "\n");
+      if (m.method === "tools/call" && !proc.hold) proc.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: m.params.name }] } }) + "\n");
+    }
+  });
+  return proc;
+}
+
+testAsync("ADR 0029: CliMcpChild multiplexes calls on one process, recycles it idle after maxAge, backs off after a young death", async () => {
+  let t = 1_000_000; const now = () => t; const procs = [];
+  const c = new WtChild({ spawnChild: async () => { const p = wtFakeProc(); procs.push(p); return p; }, now, maxAgeMs: 60_000, backoffMs: 30_000 });
+  const [a, b] = await Promise.all([c.call("WebSearch", { query: "a" }), c.call("WebFetch", { url: "https://a.io/", prompt: "x" })]);
+  assert.equal(a.result.content[0].text, "WebSearch"); assert.equal(b.result.content[0].text, "WebFetch");
+  assert.equal(procs.length, 1, "two calls, one process");
+  assert.deepEqual(procs[0].seen.map((m) => m.method), ["initialize", "notifications/initialized", "tools/call", "tools/call"]);
+  await assert.rejects(c.call("Bash", { command: "id" }), /not a web tool/);
+  assert.equal(procs[0].seen.length, 4, "a non-web tool name never reaches the child");
+  t += 61_000;
+  await c.call("WebSearch", { query: "b" });
+  assert.equal(procs.length, 2, "older than maxAge and idle: replaced before the next call");
+  assert.equal(procs[0].killed, true);
+  // a child that dies within 10 s is not restarted for backoffMs
+  procs[1].emit("exit", 1, null);
+  await assert.rejects(c.call("WebSearch", { query: "c" }), /restarting after a failure/);
+  t += 31_000;
+  await c.call("WebSearch", { query: "d" });
+  assert.equal(procs.length, 3);
+  // pending calls are rejected when the child exits mid-call
+  procs[2].hold = true;
+  const pending = c.call("WebSearch", { query: "e" });
+  await new Promise((r) => setTimeout(r, 10));
+  t += 20_000; procs[2].emit("exit", null, "SIGKILL");
+  await assert.rejects(pending, /exited/);
+  c.stop();
+});
+
+testAsync("ADR 0029: CliMcpChild refuses beyond maxInFlight + maxQueue instead of queueing without bound", async () => {
+  const procs = [];
+  const c = new WtChild({ spawnChild: async () => { const p = wtFakeProc(); p.hold = true; procs.push(p); return p; }, maxInFlight: 1, maxQueue: 1, callTimeoutMs: 200 });
+  const first = c.call("WebSearch", { query: "1" }).catch((e) => e);
+  const second = c.call("WebSearch", { query: "2" }).catch((e) => e);
+  const third = await c.call("WebSearch", { query: "3" }).catch((e) => e);
+  assert.equal(third.busy, true);
+  assert.match(String((await first).message), /no answer within/);
+  await second; c.stop();
+});
+
+// The integration tests: a real server.mjs with a fake `claude` that serves `mcp serve` over stdio
+// and appends every argv and message it receives to a log the test reads back.
+const WT_FAKE_SERVE = `#!/usr/bin/env node
+const fs = require("fs"); const log = process.env.WT_LOG;
+fs.appendFileSync(log, JSON.stringify({ argv: process.argv.slice(2) }) + "\\n");
+if (process.argv[2] !== "mcp" || process.argv[3] !== "serve") process.exit(0);
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => {
+  buf += d; let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
+    fs.appendFileSync(log, JSON.stringify({ msg: m }) + "\\n");
+    if (m.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } }) + "\\n");
+    if (m.method === "tools/call") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "fake " + m.params.name + " " + JSON.stringify(m.params.arguments) }] } }) + "\\n");
+  }
+});
+`;
+function wtFake(dir) { const p = join(dir, "claude-serve"); _ltWrite(p, WT_FAKE_SERVE); _ltChmod(p, 0o755); return p; }
+function wtLog(path) { return _ltExists(path) ? _ltRead(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []; }
+async function wtMcp(port, body, headers = {}) {
+  const r = await fetch(`http://127.0.0.1:${port}/mcp`, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers }, body: JSON.stringify(body) });
+  const text = await r.text();
+  return { status: r.status, body: text ? JSON.parse(text) : null };
+}
+
+ltTest("integration (ADR 0029): /mcp serves web_search and web_fetch from ONE child that only ever sees WebSearch/WebFetch calls", async () => {
+  if (!LT_POSIX) return;
+  const dir = ltMkdir(); const fake = wtFake(dir); const log = join(dir, "wt.log");
+  const admin = "wt-admin-key-0029-0123456789";
+  const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, WT_LOG: log, OCP_WEB_TOOLS: "WebSearch,WebFetch",
+    CLAUDE_AUTH_MODE: "multi", OCP_ADMIN_KEY: admin, OCP_TRUST_LOOPBACK: "0" }, dir);
+  try {
+    assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.exit != null), `server did not start: ${buf.err.slice(0, 300)}`);
+    // the banner line can arrive in a later chunk than "listening on": wait for it, do not race it
+    assert.ok(await ltWait(() => buf.out.includes("Web tools at POST /mcp: web_search, web_fetch")), ltDiag(buf));
+    assert.ok(await ltWait(() => wtLog(log).some((e) => e.msg?.method === "notifications/initialized")), "the child is started at boot");
+    const auth = { authorization: `Bearer ${admin}` };
+    assert.equal((await wtMcp(port, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status, 403, "no key: refused even though anonymous chat is allowed");
+    const list = await wtMcp(port, { jsonrpc: "2.0", id: 1, method: "tools/list" }, auth);
+    assert.deepEqual(list.body.result.tools.map((t) => t.name).sort(), ["web_fetch", "web_search"]);
+    const s = await wtMcp(port, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "web_search", arguments: { query: "ocp" } } }, auth);
+    assert.equal(s.body.result.content[0].text, 'fake WebSearch {"query":"ocp"}');
+    const f = await wtMcp(port, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "web_fetch", arguments: { url: "https://example.org", prompt: "x" } } }, auth);
+    assert.equal(f.body.result.content[0].text, 'fake WebFetch {"url":"https://example.org/","prompt":"x"}');
+    for (const name of ["Bash", "Read", "WebSearch"]) {
+      const r = await wtMcp(port, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name, arguments: { command: "id", query: "xx" } } }, auth);
+      assert.equal(r.body.error?.code, -32602, `${name} must be refused before the child`);
+    }
+    const get = await fetch(`http://127.0.0.1:${port}/mcp`, { headers: auth });
+    assert.equal(get.status, 405);
+    const entries = wtLog(log);
+    // (the boot `claude auth status` probe also runs the fake; it is not a web-tools spawn)
+    const spawns = entries.filter((e) => e.argv && e.argv.join(" ") !== "auth status");
+    assert.deepEqual(spawns.map((e) => e.argv), [["mcp", "serve"]], "exactly one more claude process, and it is `claude mcp serve`");
+    const calls = entries.filter((e) => e.msg?.method === "tools/call").map((e) => e.msg.params.name);
+    assert.deepEqual(calls, ["WebSearch", "WebFetch"], "the child saw the two web calls and nothing else");
+    assert.deepEqual(entries.filter((e) => e.msg).map((e) => e.msg.method), ["initialize", "notifications/initialized", "tools/call", "tools/call"]);
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
+ltTest("integration (ADR 0029): without OCP_WEB_TOOLS there is no /mcp and no child; a typo refuses to boot", async () => {
+  if (!LT_POSIX) return;
+  const dir = ltMkdir(); const fake = wtFake(dir); const log = join(dir, "wt.log");
+  const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, WT_LOG: log }, dir);
+  try {
+    assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.exit != null), `server did not start: ${buf.err.slice(0, 300)}`);
+    assert.equal((await wtMcp(port, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status, 404);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(wtLog(log).filter((e) => e.argv?.[0] === "mcp").length, 0, "no `claude mcp serve` was started");
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+  const dir2 = ltMkdir(); const fake2 = wtFake(dir2);
+  const boot = ltBoot({ CLAUDE_BIN: fake2, WT_LOG: join(dir2, "wt.log"), OCP_WEB_TOOLS: "WebSearch,Bash" }, dir2);
+  try {
+    assert.ok(await ltWait(() => boot.buf.exit != null), "must exit");
+    assert.equal(boot.buf.exit, 1);
+    assert.match(boot.buf.err, /OCP_WEB_TOOLS: unknown tool "Bash"/);
+  } finally { boot.child.kill("SIGKILL"); _ltRmRetry(dir2); }
+});

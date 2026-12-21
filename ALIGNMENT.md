@@ -132,6 +132,7 @@ ADR 0006 retroactively authorizes the B.2 endpoints listed in the inventory tabl
 | `/api/usage` | GET | B.2 (administrative) | ADR 0006 (grandfathered as of v3.16.4); auth-flag anonymous scope per ADR 0027 |
 | `/cache/stats` | GET | B.2 (administrative) | ADR 0006 (grandfathered as of v3.16.4); additive `inflight` / `requesters` per ADR 0012 |
 | `/cache` | DELETE | B.2 (administrative) | ADR 0006 (grandfathered as of v3.16.4) |
+| `/mcp` | POST | B.2 (administrative) | ADR 0029 (only when `OCP_WEB_TOOLS` is set; MCP 2025-06-18 stateless Streamable HTTP) |
 
 **Hybrid note.** `/usage` is a hybrid endpoint: the underlying call to `api.anthropic.com/v1/messages` (used to extract `anthropic-ratelimit-unified-*` headers, per the comment block introduced by `server.mjs`'s sole `// ALIGNMENT:` marker — `grep -n '^// ALIGNMENT:' server.mjs`, line 2373 as of v3.27.0) is Class A and requires the standard `cli.js` citation; the local synthesis layer that adds `proxy:` stats and `models:` snapshot is Class B and is authorized by ADR 0006. A PR touching only the wire-call layer is Class A; a PR touching only the synthesis layer is Class B; a PR touching both must satisfy both citation requirements.
 

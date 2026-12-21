@@ -227,7 +227,10 @@ export const B2_PROFILES = [
     id: "default",
     snapshotKey: "probes",
     warmUp: true,
-    env: {},
+    // OCP_WEB_TOOLS only adds POST /mcp (ADR 0029); it changes no other response, so turning it on
+    // here records that endpoint without a third profile. Its child is the fixture `claude` below,
+    // which never answers `mcp serve` -- the probe is `initialize`, which OCP answers itself.
+    env: { OCP_WEB_TOOLS: "WebSearch,WebFetch" },
     // Exact number of stub-tmux invocations a boot+probe of this profile must produce. Asserted
     // as an EQUALITY, not as "nothing that spawns a pane": an empty log is satisfied by the stub
     // never having been the binary server.mjs used at all, which is a predicate passing on a
@@ -415,6 +418,8 @@ export const B2_PROBE_PLAN = [
   { name: "PATCH /settings", method: "PATCH", path: "/settings", body: { timeout: 600000 } },
   { name: "DELETE /api/keys/:id", method: "DELETE", path: "/api/keys/:id" },
   { name: "DELETE /cache", method: "DELETE", path: "/cache" },
+  // ADR 0029. `initialize` echoes the requested protocolVersion as a VALUE only; the key set is the server's.
+  { name: "POST /mcp", method: "POST", path: "/mcp", body: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "b2-key-snapshot", version: "0" } } } },
 ];
 
 async function request(port, method, path, body) {

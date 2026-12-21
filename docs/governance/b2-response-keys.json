@@ -363,6 +363,22 @@
       "keys": [
         "cleared"
       ]
+    },
+    "POST /mcp": {
+      "status": 200,
+      "contentType": "application/json",
+      "keys": [
+        "id",
+        "jsonrpc",
+        "result",
+        "result.capabilities",
+        "result.capabilities.tools",
+        "result.capabilities.tools.listChanged",
+        "result.protocolVersion",
+        "result.serverInfo",
+        "result.serverInfo.name",
+        "result.serverInfo.version"
+      ]
     }
   },
   "probesTuiPool": {
@@ -649,6 +665,13 @@
       "contentType": "application/json",
       "keys": [
         "cleared"
+      ]
+    },
+    "POST /mcp": {
+      "status": 404,
+      "contentType": "application/json",
+      "keys": [
+        "error"
       ]
     }
   }
