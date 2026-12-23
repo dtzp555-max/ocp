@@ -117,7 +117,7 @@ node setup.mjs
 
 ```bash
 curl http://127.0.0.1:3456/v1/models
-# claude-fable-5-2, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5
+# claude-fable-5-2, claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5
 ```
 
 **Connect one IDE** — point any OpenAI-compatible tool at the proxy, then reload your shell and start a tool (Cline / Continue / Cursor / OpenCode):
@@ -207,11 +207,11 @@ Two things still describe the **host**, not the client:
 | Model ID | Context window | Notes |
 |----------|---------------:|-------|
 | `claude-fable-5-2` | 1M | Most capable; no alias, request it by id |
-| `claude-opus-5-5` | 1M | Latest Opus (default for `opus` alias) |
-| `claude-sonnet-5-5` | 1M | Latest Sonnet (default for `sonnet` alias) |
+| `claude-opus-5-6` | 1M | Latest Opus (default for `opus` alias) |
+| `claude-sonnet-5-6` | 1M | Latest Sonnet (default for `sonnet` alias) |
 | `claude-haiku-5-5` | 1M | Latest Haiku (default for `haiku` alias) |
 
-Previous model IDs (`claude-fable-5`, `claude-fable-5-1`, `claude-opus-4`..`-5`, `claude-sonnet-4-5`..`-5`, `claude-haiku-4`, `claude-haiku-4-5`, `claude-haiku-4-5-20251001`) remain accepted via `legacyAliases` in [`models.json`](./models.json) and route transparently to each family's latest model.
+Previous model IDs (`claude-fable-5`, `claude-fable-5-1`, `claude-opus-4`..`-5`, `claude-sonnet-4-5`..`-5`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-4`, `claude-haiku-4-5`, `claude-haiku-4-5-20251001`) remain accepted via `legacyAliases` in [`models.json`](./models.json) and route transparently to each family's latest model.
 
 Context windows match the Claude Code CLI registry. Each model's prompt truncation ceiling is
 derived from its own window (`contextWindow × 3` chars) — see [ADR 0011](docs/adr/0011-per-model-prompt-char-budget.md)

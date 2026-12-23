@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Claude Opus 5.6 and Claude Sonnet 5.6** replace 5.5 in `models.json`; the `opus` and `sonnet` aliases follow. `claude-opus-5-5` and `claude-sonnet-5-5` stay accepted through `legacyAliases`, so a client pinned to either is now served by 5.6. Both new ids were run live on Claude Code 2.1.357 (1M context, 128K max output as the CLI reports them); older CLI versions were not tested. Class B.1: `GET /v1/models` lists different ids, shape unchanged.
+
 ## v3.45.0 — 2026-12-05
 
 ### Added
