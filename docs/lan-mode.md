@@ -78,7 +78,7 @@ Run `ocp lan` to see your IP and ready-to-share instructions.
 **Verify:**
 ```bash
 curl http://127.0.0.1:3456/v1/models
-# Returns: claude-fable-5-2, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5
+# Returns: claude-fable-5-2, claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5
 ```
 
 ### Headless install notes
@@ -247,8 +247,8 @@ OCP Connect v1.3.0
     Provider: ocp
     Models:
       • ocp/claude-fable-5-2
-      • ocp/claude-opus-5-5
-      • ocp/claude-sonnet-5-5
+      • ocp/claude-opus-5-6
+      • ocp/claude-sonnet-5-6
       • ocp/claude-haiku-5-5
     Priority: PRIMARY (default model)
 

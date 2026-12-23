@@ -2978,16 +2978,16 @@ test("promptCharBudgetFor: the named model's OWN contextWindow × 3 chars/token"
 // assertion and fails the second, and ADR 0009's shipped behaviour fails the first.
 test("promptCharBudgetFor: a 1M model gets 3M chars while a 200k model in the SAME registry still gets 600k (#213)", () => {
   const mixed = [
-    { id: "claude-opus-5-5", contextWindow: 1000000 },
+    { id: "claude-opus-5-6", contextWindow: 1000000 },
     { id: "claude-haiku-4-5-20251001", contextWindow: 200000 },
   ];
-  assert.equal(promptCharBudgetFor(mixed, "claude-opus-5-5"), 3000000,
+  assert.equal(promptCharBudgetFor(mixed, "claude-opus-5-6"), 3000000,
     "1M entry in a mixed registry must get the 3M budget");
   assert.equal(promptCharBudgetFor(mixed, "claude-haiku-4-5-20251001"), 600000,
     "200k entry in the SAME registry must keep its 600k ceiling — a global raise turns OCP-side truncation into an upstream rejection");
 
   const spot = JSON.parse(tuiReadFileSync(new URL("./models.json", import.meta.url), "utf8"));
-  for (const id of ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]) {
+  for (const id of ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]) {
     assert.equal(promptCharBudgetFor(spot.models, id), 3000000,
       `${id} is native 1M in models.json — it must derive a 3,000,000-char budget`);
   }
@@ -9707,7 +9707,7 @@ ltTest("integration: an alias and its canonical target share ONE cache slot (nor
     const msgs = [{ role: "user", content: "alias-resolution-probe" }];
     await ltPost(port, { model: "sonnet", messages: msgs });                 // miss → spawn
     await ltWait(() => (Number(_ltRead(counter, "utf8")) || 0) >= 1, 3000);
-    await ltPost(port, { model: "claude-sonnet-5-5", messages: msgs });        // same resolved model → HIT
+    await ltPost(port, { model: "claude-sonnet-5-6", messages: msgs });        // same resolved model → HIT
     await new Promise(r => setTimeout(r, 600));
     assert.equal(Number(_ltRead(counter, "utf8")) || 0, 1,
       "the canonical id must hit the slot the alias populated — a 2nd spawn means the key still hashes the raw alias");
@@ -9749,18 +9749,18 @@ ltTest("integration (#213): native-1M catalog passes a 700k prompt whole and tru
     assert.equal(nTrunc(), 0,
       `claude-haiku-5-5 is native 1M: a 700k-char prompt must pass whole. stderr: ${buf.err.slice(-400)}`);
 
-    // Arm 2 — claude-opus-5-5 (1M): IDENTICAL 700k prompt must NOT truncate.
-    await ltPost(port, { model: "claude-opus-5-5", messages: ltOverBudgetHistory(big) });
+    // Arm 2 — claude-opus-5-6 (1M): IDENTICAL 700k prompt must NOT truncate.
+    await ltPost(port, { model: "claude-opus-5-6", messages: ltOverBudgetHistory(big) });
     assert.ok(await ltWait(() => (Number(_ltRead(counter, "utf8")) || 0) >= 2, 15000),
       `arm 2 must reach the spawn, otherwise the no-truncation assertion below is vacuous. ${ltDiag(buf)}`);
     assert.equal(nTrunc(), 0,
-      `claude-opus-5-5 is native 1M: the same 700k-char prompt must pass through WHOLE. stderr: ${buf.err.slice(-400)}`);
+      `claude-opus-5-6 is native 1M: the same 700k-char prompt must pass through WHOLE. stderr: ${buf.err.slice(-400)}`);
 
     // Arm 3 — the 1M model's budget is a real 3,000,000, not "no ceiling". Proves arms 1-2 passed
     // because the budget is larger, not because the guard was disabled.
-    await ltPost(port, { model: "claude-opus-5-5", messages: ltOverBudgetHistory("y".repeat(3100000)) });
+    await ltPost(port, { model: "claude-opus-5-6", messages: ltOverBudgetHistory("y".repeat(3100000)) });
     assert.ok(await ltWait(() => nTrunc() >= 1, 20000),
-      `claude-opus-5-5 must still truncate ABOVE its own 3,000,000-char budget — otherwise the guard is ` +
+      `claude-opus-5-6 must still truncate ABOVE its own 3,000,000-char budget — otherwise the guard is ` +
       `off for this model rather than merely wider. ${ltDiag(buf)}`);
     const hit3 = buf.err.split("\n").find(l => l.includes('"prompt_truncated"'));
     assert.match(hit3, /"maxChars":3000000/,
@@ -9793,7 +9793,7 @@ ltTest("integration (ADR 0011): /settings maxPromptChars is a GLOBAL override th
     assert.equal(before.maxPromptChars.value, 3000000,
       "with no override set, GET /settings must report min(contextWindow) x 3 across live models.json (3,000,000)");
 
-    // Install a global override well BELOW what claude-opus-5-5 derives on its own (3,000,000).
+    // Install a global override well BELOW what claude-opus-5-6 derives on its own (3,000,000).
     const patch = await fetch(`http://127.0.0.1:${port}/settings`, {
       method: "PATCH", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ maxPromptChars: 200000 }),
@@ -9802,12 +9802,12 @@ ltTest("integration (ADR 0011): /settings maxPromptChars is a GLOBAL override th
     assert.equal((await getSettings()).maxPromptChars.value, 200000, "GET must report the override that was just installed");
 
     // The 1M model must now truncate at the OVERRIDE, not at its own 3,000,000 budget.
-    await ltPost(port, { model: "claude-opus-5-5", messages: ltOverBudgetHistory("z".repeat(700000)) });
+    await ltPost(port, { model: "claude-opus-5-6", messages: ltOverBudgetHistory("z".repeat(700000)) });
     assert.ok(await ltWait(() => nTrunc() >= 1, 15000),
-      `the global override must apply to claude-opus-5-5 too — without it a 700k prompt would pass whole. ${ltDiag(buf)}`);
+      `the global override must apply to claude-opus-5-6 too — without it a 700k prompt would pass whole. ${ltDiag(buf)}`);
     const hit = buf.err.split("\n").find(l => l.includes('"prompt_truncated"'));
     assert.match(hit, /"maxChars":200000/,
-      `the override is ABSOLUTE: claude-opus-5-5's ceiling must be the 200000 that was set, not its derived ` +
+      `the override is ABSOLUTE: claude-opus-5-6's ceiling must be the 200000 that was set, not its derived ` +
       `3000000 and not a min/max blend with it. Got: ${hit}`);
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
 });
@@ -9832,12 +9832,12 @@ ltTest("integration (#213): the TUI path bounds the prompt per model too, not by
     assert.match(truncLines()[0], /"maxChars":3000000/,
       `TUI ceiling for claude-haiku-5-5 must be 3000000. Got: ${truncLines()[0]}`);
 
-    // Arm 2 — claude-opus-5-5 (1M), over its 3,000,000 ceiling.
-    await ltPost(port, { model: "claude-opus-5-5", messages: ltOverBudgetHistory("y".repeat(3100000)) });
+    // Arm 2 — claude-opus-5-6 (1M), over its 3,000,000 ceiling.
+    await ltPost(port, { model: "claude-opus-5-6", messages: ltOverBudgetHistory("y".repeat(3100000)) });
     assert.ok(await ltWait(() => truncLines().length >= 2, 25000),
-      `the TUI path must truncate a 3.1M prompt even for claude-opus-5-5. ${ltDiag(buf)}`);
+      `the TUI path must truncate a 3.1M prompt even for claude-opus-5-6. ${ltDiag(buf)}`);
     assert.match(truncLines()[1], /"maxChars":3000000/,
-      `TUI ceiling for claude-opus-5-5 must be its own 3000000, not a legacy 600000 fallback. Got: ${truncLines()[1]}`);
+      `TUI ceiling for claude-opus-5-6 must be its own 3000000, not a legacy 600000 fallback. Got: ${truncLines()[1]}`);
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
 });
 
@@ -9990,7 +9990,7 @@ ltTest("integration: an alias and its canonical target share ONE cache slot (STR
     const msgs = [{ role: "user", content: "structured-alias-probe" }];
     await ltPost(port, { model: "sonnet", messages: msgs, response_format: rf });
     await ltWait(() => (Number(_ltRead(counter, "utf8")) || 0) >= 1, 4000);
-    await ltPost(port, { model: "claude-sonnet-5-5", messages: msgs, response_format: rf });
+    await ltPost(port, { model: "claude-sonnet-5-6", messages: msgs, response_format: rf });
     await new Promise(r => setTimeout(r, 600));
     assert.equal(Number(_ltRead(counter, "utf8")) || 0, 1,
       "structured cache key must resolve the alias too — this is the path the epoch-only fix missed");
@@ -23009,12 +23009,12 @@ test("models.json aliases.haiku === 'claude-haiku-5-5' (haiku-alias SPOT)", () =
   assert.equal(_spotModels.aliases.haiku, "claude-haiku-5-5");
 });
 
-test("models.json aliases.sonnet === 'claude-sonnet-5-5' (default-request-model SPOT)", () => {
-  assert.equal(_spotModels.aliases.sonnet, "claude-sonnet-5-5");
+test("models.json aliases.sonnet === 'claude-sonnet-5-6' (default-request-model SPOT)", () => {
+  assert.equal(_spotModels.aliases.sonnet, "claude-sonnet-5-6");
 });
 
-test("models.json aliases.opus === 'claude-opus-5-5' (opus-alias SPOT)", () => {
-  assert.equal(_spotModels.aliases.opus, "claude-opus-5-5");
+test("models.json aliases.opus === 'claude-opus-5-6' (opus-alias SPOT)", () => {
+  assert.equal(_spotModels.aliases.opus, "claude-opus-5-6");
 });
 
 // ── Referential integrity (PR #152 review) ──────────────────────────────────
@@ -23029,22 +23029,24 @@ const _spotModelIds = new Set(_spotModels.models.map(m => m.id));
 test("models.json: exposes only the 4 latest models (one per family) and maps retired IDs via legacyAliases", () => {
   assert.deepEqual(_spotModels.models.map(m => m.id), [
     "claude-fable-5-2",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
     "claude-haiku-5-5",
   ]);
   const expectedLegacy = {
+    "claude-opus-5-5": "claude-opus-5-6",
+    "claude-sonnet-5-5": "claude-sonnet-5-6",
     "claude-fable-5-1": "claude-fable-5-2",
     "claude-fable-5": "claude-fable-5-2",
-    "claude-opus-5": "claude-opus-5-5",
-    "claude-opus-4-8": "claude-opus-5-5",
-    "claude-opus-4-7": "claude-opus-5-5",
-    "claude-opus-4-6": "claude-opus-5-5",
-    "claude-opus-4-5": "claude-opus-5-5",
-    "claude-opus-4": "claude-opus-5-5",
-    "claude-sonnet-5": "claude-sonnet-5-5",
-    "claude-sonnet-4-6": "claude-sonnet-5-5",
-    "claude-sonnet-4-5": "claude-sonnet-5-5",
+    "claude-opus-5": "claude-opus-5-6",
+    "claude-opus-4-8": "claude-opus-5-6",
+    "claude-opus-4-7": "claude-opus-5-6",
+    "claude-opus-4-6": "claude-opus-5-6",
+    "claude-opus-4-5": "claude-opus-5-6",
+    "claude-opus-4": "claude-opus-5-6",
+    "claude-sonnet-5": "claude-sonnet-5-6",
+    "claude-sonnet-4-6": "claude-sonnet-5-6",
+    "claude-sonnet-4-5": "claude-sonnet-5-6",
     "claude-haiku-4-5-20251001": "claude-haiku-5-5",
     "claude-haiku-4": "claude-haiku-5-5",
     "claude-haiku-4-5": "claude-haiku-5-5",
@@ -23110,8 +23112,8 @@ test("models.json: every contextWindow is a positive integer (shape guard; the c
 const _spotRegistryContextWindow = {
   "claude-fable-5-2": 1000000, // CLI 2.1.323 registry: context:{window:1e6}
   "claude-haiku-5-5": 1000000, // CLI 2.1.323 registry: context:{window:1e6}
-  "claude-sonnet-5-5": 1000000, // CLI 2.1.284 registry: context:{window:1e6}
-  "claude-opus-5-5": 1000000,   // CLI 2.1.280 registry: context:{window:1e6}
+  "claude-sonnet-5-6": 1000000, // CLI 2.1.357 modelUsage.contextWindow (live -p run)
+  "claude-opus-5-6": 1000000,   // CLI 2.1.357 modelUsage.contextWindow (live -p run)
 };
 
 test("models.json: contextWindow equals the CLI registry exactly, for every model (#213)", () => {
@@ -23186,10 +23188,10 @@ test("models.json: every aliases value resolves to a real models[].id (referenti
 const _spotRegistryMaxTokens = {
   // CLI 2.1.323 registry: claude-fable-5-2 and claude-haiku-5-5 both {default:128000,upper:128000}.
   "claude-fable-5-2": 128000, "claude-haiku-5-5": 128000,
-  // claude-sonnet-5-5: CLI 2.1.284 registry, max_output_tokens:{default:128000,upper:128000}.
-  "claude-sonnet-5-5": 128000,
-  // claude-opus-5-5: CLI 2.1.280 registry, max_output_tokens:{default:128000,upper:128000}.
-  "claude-opus-5-5": 128000,
+  // claude-sonnet-5-6: CLI 2.1.357 modelUsage.maxOutputTokens (live -p run), not a binary-registry read.
+  "claude-sonnet-5-6": 128000,
+  // claude-opus-5-6: CLI 2.1.357 modelUsage.maxOutputTokens (live -p run), not a binary-registry read.
+  "claude-opus-5-6": 128000,
 };
 test("models.json: every maxTokens equals the CLI registry's max_output_tokens.default (#195)", () => {
   for (const m of _spotModels.models) {
@@ -25067,10 +25069,12 @@ const _OC_EXPECTED_MODEL_META_TABLE = {
   "claude-haiku-5-5": { name: "Claude Haiku (OCP)", reasoning: true, maxTokens: 128000, contextWindow: 1000000 },
   "claude-fable-5": { name: "Claude Fable (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 1000000 },
   "claude-opus-4-5": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 32000, contextWindow: 200000 },
+  "claude-opus-5-6": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 128000, contextWindow: 1000000 },
   "claude-opus-5-5": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 128000, contextWindow: 1000000 },
   "claude-opus-5": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 1000000 },
   "claude-opus-4-8": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 1000000 },
   "claude-opus-4-7": { name: "Claude Opus (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 1000000 },
+  "claude-sonnet-5-6": { name: "Claude Sonnet (OCP)", reasoning: true, maxTokens: 128000, contextWindow: 1000000 },
   "claude-sonnet-5-5": { name: "Claude Sonnet (OCP)", reasoning: true, maxTokens: 128000, contextWindow: 1000000 },
   "claude-sonnet-5": { name: "Claude Sonnet (OCP)", reasoning: true, maxTokens: 64000, contextWindow: 1000000 },
 };
