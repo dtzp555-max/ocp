@@ -34971,6 +34971,24 @@ testAsync("ADR 0029: handleMcpPost speaks stateless MCP and calls the child only
   assert.match(err.body.result.content[0].text, /boom/);
 });
 
+testAsync("ADR 0029: a tool call is metered once, after validation: over quota is 429 and never reaches the child", async () => {
+  const rows = []; let over = null; let reached = 0; let answer = { content: [{ type: "text", text: "four" }] };
+  const child = { call: async () => { reached++; if (answer instanceof Error) throw answer; return { result: answer }; } };
+  const post = (m) => wtPost(JSON.stringify({ jsonrpc: "2.0", id: 1, ...m }), { enabled: wtParse("WebSearch"), child, quota: () => over, record: (r) => rows.push(r) });
+  const call = (args) => post({ method: "tools/call", params: { name: "web_search", arguments: args } });
+  await call({ query: "xx" });
+  assert.deepEqual(rows.map(({ elapsedMs, ...r }) => r), [{ tool: "web_search", promptChars: '{"query":"xx"}'.length, responseChars: 4, success: true }]);
+  answer = { content: [], isError: true }; await call({ query: "xx" });
+  answer = new Error("boom"); await call({ query: "xx" });
+  assert.deepEqual(rows.map((r) => r.success), [true, false, false], "a failed call is recorded as a failure");
+  over = "Quota exceeded: 1/1";
+  const r = await call({ query: "xx" });
+  assert.equal(r.status, 429); assert.deepEqual(r.body, { jsonrpc: "2.0", id: 1, error: { code: -32000, message: over } });
+  assert.equal((await call({ nope: 1 })).body.error.code, -32602, "an invalid call is refused as invalid, not as over quota");
+  assert.equal((await post({ method: "tools/list" })).status, 200, "listing tools costs nothing");
+  assert.equal(reached, 3); assert.equal(rows.length, 3, "refused calls are not recorded");
+});
+
 function wtFakeProc() {
   const proc = new EventEmitter();
   proc.stdin = new WtPassThrough(); proc.stdout = new WtPassThrough(); proc.stderr = new WtPassThrough();
@@ -35046,6 +35064,7 @@ process.stdin.on("data", (d) => {
   }
 });
 `;
+const WT_TOKEN = "wt-dummy-token-0029"; // the child starts only in the isolated HOME with a token (decision 4)
 function wtFake(dir) { const p = join(dir, "claude-serve"); _ltWrite(p, WT_FAKE_SERVE); _ltChmod(p, 0o755); return p; }
 function wtLog(path) { return _ltExists(path) ? _ltRead(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []; }
 async function wtMcp(port, body, headers = {}) {
@@ -35059,7 +35078,7 @@ ltTest("integration (ADR 0029): /mcp serves web_search and web_fetch from ONE ch
   const dir = ltMkdir(); const fake = wtFake(dir); const log = join(dir, "wt.log");
   const admin = "wt-admin-key-0029-0123456789";
   const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, WT_LOG: log, OCP_WEB_TOOLS: "WebSearch,WebFetch",
-    CLAUDE_AUTH_MODE: "multi", OCP_ADMIN_KEY: admin, OCP_TRUST_LOOPBACK: "0" }, dir);
+    CLAUDE_AUTH_MODE: "multi", OCP_ADMIN_KEY: admin, OCP_TRUST_LOOPBACK: "0", CLAUDE_CODE_OAUTH_TOKEN: WT_TOKEN }, dir);
   try {
     assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.exit != null), `server did not start: ${buf.err.slice(0, 300)}`);
     // the banner line can arrive in a later chunk than "listening on": wait for it, do not race it
@@ -35087,6 +35106,47 @@ ltTest("integration (ADR 0029): /mcp serves web_search and web_fetch from ONE ch
     assert.deepEqual(calls, ["WebSearch", "WebFetch"], "the child saw the two web calls and nothing else");
     assert.deepEqual(entries.filter((e) => e.msg).map((e) => e.msg.method), ["initialize", "notifications/initialized", "tools/call", "tools/call"]);
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
+ltTest("integration (ADR 0029): a key's quota covers /mcp tool calls, and /api/usage reports them", async () => {
+  if (!LT_POSIX) return;
+  const dir = ltMkdir(); const fake = wtFake(dir); const log = join(dir, "wt.log");
+  const admin = { authorization: "Bearer wt-admin-key-0029-0123456789", "content-type": "application/json" };
+  const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, WT_LOG: log, OCP_WEB_TOOLS: "WebSearch", CLAUDE_AUTH_MODE: "multi",
+    OCP_ADMIN_KEY: "wt-admin-key-0029-0123456789", OCP_TRUST_LOOPBACK: "0", CLAUDE_CODE_OAUTH_TOKEN: WT_TOKEN }, dir);
+  try {
+    assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.exit != null), `server did not start: ${buf.err.slice(0, 300)}`);
+    const api = async (path, method = "GET", body) => (await fetch(`http://127.0.0.1:${port}${path}`, { method, headers: admin, body: body && JSON.stringify(body) })).json();
+    const made = await api("/api/keys", "POST", { name: "wt-metered" });
+    const key = { authorization: `Bearer ${made.key}` };
+    await api("/api/keys/wt-metered/quota", "PATCH", { daily: 1 });
+    const search = (id, args = { query: "ocp" }) => wtMcp(port, { jsonrpc: "2.0", id, method: "tools/call", params: { name: "web_search", arguments: args } }, key);
+    assert.equal((await search(1, { query: "ocp", nope: 1 })).body.error.code, -32602);
+    assert.equal((await search(2)).status, 200, "an invalid call did not use up the quota");
+    const over = await search(3);
+    assert.equal(over.status, 429); assert.equal(over.body.id, 3); assert.match(over.body.error.message, /Quota exceeded: 1\/1 requests \(daily\)/);
+    const chat = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, { method: "POST", headers: { ...key, "content-type": "application/json" },
+      body: JSON.stringify({ model: "sonnet", messages: [{ role: "user", content: "hi" }] }) });
+    assert.equal(chat.status, 429, "chat and web tools share one quota");
+    assert.equal((await chat.json()).error.quota.used, 1);
+    const usage = JSON.stringify(await api("/api/usage?all=true"));
+    assert.match(usage, /"wt-metered"/); assert.match(usage, /"web_search"/);
+    assert.equal(wtLog(log).filter((e) => e.msg?.method === "tools/call").length, 1);
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
+ltTest("integration (ADR 0029): the child never starts in the real HOME: neither without a token nor with OCP_SPAWN_REAL_HOME=1", async () => {
+  if (!LT_POSIX) return;
+  for (const env of [{ CLAUDE_CODE_OAUTH_TOKEN: "" }, { CLAUDE_CODE_OAUTH_TOKEN: WT_TOKEN, OCP_SPAWN_REAL_HOME: "1" }]) {
+    const dir = ltMkdir(); const fake = wtFake(dir); const log = join(dir, "wt.log");
+    const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, WT_LOG: log, OCP_WEB_TOOLS: "WebSearch", ...env }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.exit != null), `server did not start: ${buf.err.slice(0, 300)}`);
+      const r = await wtMcp(port, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_search", arguments: { query: "ocp" } } });
+      assert.equal(r.body.result.isError, true, JSON.stringify(r.body));
+      assert.equal(wtLog(log).filter((e) => e.argv?.[0] === "mcp").length, 0, "no `claude mcp serve` was started");
+    } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+  }
 });
 
 ltTest("integration (ADR 0029): without OCP_WEB_TOOLS there is no /mcp and no child; a typo refuses to boot", async () => {

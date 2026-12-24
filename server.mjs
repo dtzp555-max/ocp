@@ -935,9 +935,11 @@ try { WEB_TOOLS = parseWebTools(process.env.OCP_WEB_TOOLS); } catch (e) {
 // mutex (that mutex is held for a spawn's lifetime): without a resolvable token it does not start.
 async function spawnWebToolsChild() {
   const decision = await resolveSpawnDecision();
-  if (decision.releaseFallback) {
-    try { decision.releaseFallback(); } catch { /* best effort */ }
-    throw new Error("web tools need a spawn token for the isolated HOME, and none could be resolved");
+  // Never in the real HOME, whatever the reason there is no isolation: no token (releaseFallback set), or
+  // isolation switched off (OCP_SPAWN_REAL_HOME=1, releaseFallback null).
+  if (!decision.isolated || !decision.token) {
+    if (decision.releaseFallback) { try { decision.releaseFallback(); } catch { /* best effort */ } }
+    throw new Error("web tools need the isolated spawn HOME and a spawn token; this OCP has " + (decision.releaseFallback ? "no usable token" : "no isolated HOME"));
   }
   const env = { ...process.env };
   delete env.CLAUDECODE;
@@ -947,14 +949,11 @@ async function spawnWebToolsChild() {
   scrubInboundAuthEnv(env);
   env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
   env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
-  const opts = { env, stdio: ["pipe", "pipe", "pipe"] };
+  env.HOME = decision.home;
+  if (process.platform === "win32") env.USERPROFILE = decision.home;
+  env.CLAUDE_CODE_OAUTH_TOKEN = decision.token;
+  const opts = { env, cwd: decision.home, stdio: ["pipe", "pipe", "pipe"] };
   if (process.platform === "win32") opts.windowsHide = true;
-  if (decision.isolated && decision.token) {
-    env.HOME = decision.home;
-    if (process.platform === "win32") env.USERPROFILE = decision.home;
-    env.CLAUDE_CODE_OAUTH_TOKEN = decision.token;
-    opts.cwd = decision.home;
-  }
   const proc = spawn(CLAUDE, ["mcp", "serve"], opts);
   await new Promise((resolve, reject) => { proc.once("spawn", resolve); proc.once("error", reject); });
   return proc;
@@ -4615,6 +4614,17 @@ async function handleToolTurn(req, res, model, messages, conversationId, parsed,
   }
 }
 
+// The quota gate of every metered route: null, or what was exceeded. Identified per-key callers only
+// (not anonymous/admin/local). Fails open: a broken usage table must not take the proxy down.
+function exceededQuota(req) {
+  if (!req._authKeyId) return null;
+  let exceeded;
+  try { exceeded = checkQuota(req._authKeyId, req._authKeyName); } catch (e) { logEvent("error", "quota_check_failed", { error: e.message }); return null; }
+  if (!exceeded) return null;
+  logEvent("warn", "quota_exceeded", { keyId: req._authKeyId, keyName: req._authKeyName, period: exceeded.period, limit: exceeded.limit, used: exceeded.used });
+  return { ...exceeded, message: `Quota exceeded: ${exceeded.used}/${exceeded.limit} requests (${exceeded.period}). Resets ${exceeded.resetsIn}.` };
+}
+
 // Stateless Streamable-HTTP MCP (ADR 0029): one JSON-RPC message per POST, a JSON answer, no SSE
 // stream and no session, so GET/DELETE are 405. lib/web-tools.mjs does the protocol and the boundary.
 async function handleWebToolsMcp(req, res) {
@@ -4627,7 +4637,9 @@ async function handleWebToolsMcp(req, res) {
       if (body.length > 65536) return jsonResponse(res, 413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large (max 65536 characters)" } });
     }
   } catch { if (!res.headersSent) { try { res.writeHead(400); res.end(); } catch {} } return; }
-  const r = await handleMcpPost(body, { enabled: WEB_TOOLS, child: webToolsChild, version: VERSION, log: (...a) => logEvent(...a), keyName: req._authKeyName });
+  const r = await handleMcpPost(body, { enabled: WEB_TOOLS, child: webToolsChild, version: VERSION, log: (...a) => logEvent(...a), keyName: req._authKeyName,
+    quota: () => exceededQuota(req)?.message ?? null,
+    record: ({ tool, ...u }) => { try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model: tool, ...u }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); } } });
   if (!r.body) { res.writeHead(r.status); res.end(); return; }
   return jsonResponse(res, r.status, r.body);
 }
@@ -4869,19 +4881,10 @@ async function handleChatCompletions(req, res) {
   // recordUsage) are not counted. This is internal family rate-limiting, not a payment
   // boundary — bounded overshoot is acceptable. (issue #111)
   // Quota check — only for identified per-key users (not anonymous/admin/local)
-  if (req._authKeyId) {
-    let exceeded;
-    try { exceeded = checkQuota(req._authKeyId, req._authKeyName); } catch (e) { logEvent("error", "quota_check_failed", { error: e.message }); exceeded = null; }
-    if (exceeded) {
-      logEvent("warn", "quota_exceeded", { keyId: req._authKeyId, keyName: req._authKeyName, period: exceeded.period, limit: exceeded.limit, used: exceeded.used });
-      return jsonResponse(res, 429, {
-        error: {
-          message: `Quota exceeded: ${exceeded.used}/${exceeded.limit} requests (${exceeded.period}). Resets ${exceeded.resetsIn}.`,
-          type: "quota_exceeded",
-          quota: exceeded,
-        },
-      });
-    }
+  const overQuota = exceededQuota(req);
+  if (overQuota) {
+    const { message, ...quota } = overQuota;
+    return jsonResponse(res, 429, { error: { message, type: "quota_exceeded", quota } });
   }
 
   // #467 / ADR 0021: the request is about to be SERVED, and any tools it declared are being

@@ -1,7 +1,7 @@
 # ADR 0029 — Claude Code's web tools over MCP (`POST /mcp`)
 
 **Date:** 2026-12-21
-**Status:** Proposed
+**Status:** Accepted (maintainer decision on #562, 2026-12-24)
 **Scope:** Class B.2 — a new OCP-owned endpoint, `POST /mcp`, off unless `OCP_WEB_TOOLS` is set.
 Protocol authority: the Model Context Protocol specification, revision 2025-06-18, "Transports →
 Streamable HTTP" (the stateless subset: one JSON-RPC message per POST, `application/json` answer)
@@ -53,7 +53,8 @@ or forwarding a client's `tools/call` to it, would hand any caller a shell on th
 4. **Same spawn discipline as `-p`.** No inbound OCP credential (#328), no `ANTHROPIC_*` override, no
    CLAUDE.md or auto-memory, the isolated HOME and spawn token. It never takes the real-HOME fallback
    mutex (a spawn holds it for its lifetime, and this one lives indefinitely): without a resolvable
-   spawn token the child does not start and calls answer `isError`.
+   spawn token, or with the isolation switched off (`OCP_SPAWN_REAL_HOME=1`), the child does not start
+   and calls answer `isError`.
 5. **Callers OCP can name.** The shared auth step runs first, as for every route. Then `/mcp` admits
    only the admin key, a named DB key, the shared key or a trusted loopback caller; an anonymous caller
    gets 403 even where anonymous chat is allowed, because WebFetch makes requests from the OCP host.
@@ -63,6 +64,15 @@ or forwarding a client's `tools/call` to it, would hand any caller a shell on th
    Bodies over 64 KiB answer 413.
 7. **Bounded.** `OCP_WEB_MAX_CONCURRENT` calls at once (default 2), 8 more wait, the rest are refused
    at once; 120 s per call. Results keep text content only, capped at 100 000 characters.
+8. **Metered like a chat request.** A `tools/call` that passed validation counts as ONE request, on the
+   same per-key daily/weekly/monthly quota as `/v1/chat/completions`: a key over its quota gets HTTP 429
+   with a JSON-RPC error (-32000), and the child is not called. Every call handed to the child is one
+   usage row, with the MCP tool name (`web_search`, `web_fetch`) as its `model`, the length of the
+   rebuilt arguments as prompt characters and of the returned text as response characters. The existing
+   rules hold unchanged: a failed call (`isError`, including "too many calls at once") is recorded as an
+   error and does not use up quota; callers without a key id (admin, shared, loopback) have no quota;
+   concurrent calls at the boundary can overshoot (#111). Not metered: `initialize`, `ping`,
+   `tools/list`, and calls refused for an unknown tool, invalid arguments or quota.
 
 ## Consequences
 
@@ -80,6 +90,9 @@ or forwarding a client's `tools/call` to it, would hand any caller a shell on th
   this ADR does not add one.
 - Calls do not go through the `-p` semaphore or the circuit breaker: they are not chat turns, and
   their own cap (7) applies. They are logged as `web_tool_ok` / `web_tool_error` with the key name.
+- **`/api/usage` now also counts web tool calls** where `OCP_WEB_TOOLS` is set: a key's `requests` is chat
+  requests plus tool calls, and `web_search` / `web_fetch` appear where a model id was expected. A reader
+  that needs chat only filters on those two names.
 - No B.2 response key-set change for any existing endpoint.
 
 ## Rejected
