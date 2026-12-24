@@ -25,6 +25,10 @@
  *   OCP_TUI_MAX_CONCURRENT       — max concurrent interactive TUI turns, TUI-mode path (default: 2)
  *   OCP_TUI_POOL_SIZE            — pre-booted warm `claude` panes held for TUI-mode (default: 0 = off;
  *                                  max 32). Each is a live idle process; cuts ~3-4s per request.
+ *   OCP_WEB_TOOLS                — Claude Code tools served as MCP tools at POST /mcp: "WebSearch",
+ *                                  "WebFetch" or both, comma-separated (default: unset = no /mcp endpoint).
+ *                                  One long-lived `claude mcp serve` child answers every call (ADR 0029).
+ *   OCP_WEB_MAX_CONCURRENT       — web tool calls run at once; up to 8 more wait (default: 2)
  *   OCP_SPAWN_REAL_HOME          — "1" forces the -p spawn to use the real HOME (disables the
  *                                  latency spawn-home isolation; default: isolated when a token exists)
  *   CLAUDE_BREAKER_THRESHOLD     — failures in window before circuit opens (default: 6)
@@ -64,6 +68,7 @@ import { TuiPanePool, resolvePoolSize, POOL_MAX_SIZE } from "./lib/tui/pool.mjs"
 import { TuiDeltaAssembler, DEFAULT_HOLDBACK_CHARS, resolveStreamHoldback } from "./lib/tui/stream.mjs";
 import { createSerialMutex, createTtlCache, orderLabelsLastGoodFirst, scrubInboundAuthEnv, applyRequestVerdictTtl } from "./lib/spawn-auth.mjs";
 import { makeResolveSpawnToken } from "./lib/spawn-token.mjs";
+import { parseWebTools, CliMcpChild, handleMcpPost } from "./lib/web-tools.mjs";
 import { classifyCapabilityProbe, capabilityBootError } from "./lib/claude-capability.mjs";
 import { hasImageContent, buildImageBlocks, buildStreamJsonInput, MultimodalError } from "./lib/multimodal.mjs";
 import { parsePositiveInt } from "./lib/env.mjs";
@@ -916,6 +921,44 @@ async function resolveSpawnDecision() {
 // idempotent cleanup() (proc exit/close/error/timeout) — the #37/#40 slot-leak guard.
 const claudeSemaphore = new TuiSemaphore(MAX_CONCURRENT, { maxQueue: CLAUDE_MAX_QUEUE });
 
+// ── Web tools over MCP (ADR 0029) ─────────────────────────────────────────────────────────────────
+// A typo in OCP_WEB_TOOLS is fatal rather than ignored: a dropped name would leave a tool off, or look on.
+let WEB_TOOLS;
+try { WEB_TOOLS = parseWebTools(process.env.OCP_WEB_TOOLS); } catch (e) {
+  console.error(`FATAL: ${e.message}\n  See docs/adr/0029-web-tools-over-mcp.md. Refusing to start.`);
+  process.exit(1);
+}
+
+// The child gets the SAME environment discipline as a -p spawn (spawnClaudeProcess): no inbound OCP
+// credential (#328), no API-key/base-URL override, no CLAUDE.md or auto-memory, and the isolated HOME
+// and token when there is one. It lives indefinitely, so it must never hold the real-HOME fallback
+// mutex (that mutex is held for a spawn's lifetime): without a resolvable token it does not start.
+async function spawnWebToolsChild() {
+  const decision = await resolveSpawnDecision();
+  // Never in the real HOME, whatever the reason there is no isolation: no token (releaseFallback set), or
+  // isolation switched off (OCP_SPAWN_REAL_HOME=1, releaseFallback null).
+  if (!decision.isolated || !decision.token) {
+    if (decision.releaseFallback) { try { decision.releaseFallback(); } catch { /* best effort */ } }
+    throw new Error("web tools need the isolated spawn HOME and a spawn token; this OCP has " + (decision.releaseFallback ? "no usable token" : "no isolated HOME"));
+  }
+  const env = { ...process.env };
+  delete env.CLAUDECODE;
+  delete env.ANTHROPIC_API_KEY;
+  delete env.ANTHROPIC_BASE_URL;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+  scrubInboundAuthEnv(env);
+  env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
+  env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+  env.HOME = decision.home;
+  if (process.platform === "win32") env.USERPROFILE = decision.home;
+  env.CLAUDE_CODE_OAUTH_TOKEN = decision.token;
+  const opts = { env, cwd: decision.home, stdio: ["pipe", "pipe", "pipe"] };
+  if (process.platform === "win32") opts.windowsHide = true;
+  const proc = spawn(CLAUDE, ["mcp", "serve"], opts);
+  await new Promise((resolve, reject) => { proc.once("spawn", resolve); proc.once("error", reject); });
+  return proc;
+}
+
 // Tagged error so callers can map this single overflow case to HTTP 429 (every OTHER throw stays
 // a 500). Carries retryAfter for the Retry-After header.
 class ConcurrencyOverflowError extends Error {
@@ -1109,6 +1152,10 @@ if (!TRUST_LOOPBACK && AUTH_MODE === "multi" && !ADMIN_KEY) {
 }
 
 const VERSION = _pkg.version;
+const webToolsChild = WEB_TOOLS.size
+  ? new CliMcpChild({ spawnChild: spawnWebToolsChild, log: (...a) => logEvent(...a), clientInfo: { name: "ocp", version: VERSION },
+      maxInFlight: parseIntEnv("OCP_WEB_MAX_CONCURRENT", 2) })
+  : null;
 const START_TIME = Date.now();
 
 // ── Structured logging helper ───────────────────────────────────────────
@@ -4570,6 +4617,36 @@ async function handleToolTurn(req, res, model, messages, conversationId, parsed,
   }
 }
 
+// The quota gate of every metered route: null, or what was exceeded. Identified per-key callers only
+// (not anonymous/admin/local). Fails open: a broken usage table must not take the proxy down.
+function exceededQuota(req) {
+  if (!req._authKeyId) return null;
+  let exceeded;
+  try { exceeded = checkQuota(req._authKeyId, req._authKeyName); } catch (e) { logEvent("error", "quota_check_failed", { error: e.message }); return null; }
+  if (!exceeded) return null;
+  logEvent("warn", "quota_exceeded", { keyId: req._authKeyId, keyName: req._authKeyName, period: exceeded.period, limit: exceeded.limit, used: exceeded.used });
+  return { ...exceeded, message: `Quota exceeded: ${exceeded.used}/${exceeded.limit} requests (${exceeded.period}). Resets ${exceeded.resetsIn}.` };
+}
+
+// Stateless Streamable-HTTP MCP (ADR 0029): one JSON-RPC message per POST, a JSON answer, no SSE
+// stream and no session, so GET/DELETE are 405. lib/web-tools.mjs does the protocol and the boundary.
+async function handleWebToolsMcp(req, res) {
+  if (req.method !== "POST") { res.writeHead(405, { Allow: "POST" }); res.end(); return; }
+  req.setEncoding("utf8");
+  let body = "";
+  try {
+    for await (const chunk of req) {
+      body += chunk;
+      if (body.length > 65536) return jsonResponse(res, 413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large (max 65536 characters)" } });
+    }
+  } catch { if (!res.headersSent) { try { res.writeHead(400); res.end(); } catch {} } return; }
+  const r = await handleMcpPost(body, { enabled: WEB_TOOLS, child: webToolsChild, version: VERSION, log: (...a) => logEvent(...a), keyName: req._authKeyName,
+    quota: () => exceededQuota(req)?.message ?? null,
+    record: ({ tool, ...u }) => { try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model: tool, ...u }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); } } });
+  if (!r.body) { res.writeHead(r.status); res.end(); return; }
+  return jsonResponse(res, r.status, r.body);
+}
+
 async function handleChatCompletions(req, res) {
   // #359: see handleSettings. Chunk boundaries are chosen by the kernel and the network, so a
   // multi-byte character in a prompt is split unpredictably rather than rarely; setEncoding makes
@@ -4807,19 +4884,10 @@ async function handleChatCompletions(req, res) {
   // recordUsage) are not counted. This is internal family rate-limiting, not a payment
   // boundary — bounded overshoot is acceptable. (issue #111)
   // Quota check — only for identified per-key users (not anonymous/admin/local)
-  if (req._authKeyId) {
-    let exceeded;
-    try { exceeded = checkQuota(req._authKeyId, req._authKeyName); } catch (e) { logEvent("error", "quota_check_failed", { error: e.message }); exceeded = null; }
-    if (exceeded) {
-      logEvent("warn", "quota_exceeded", { keyId: req._authKeyId, keyName: req._authKeyName, period: exceeded.period, limit: exceeded.limit, used: exceeded.used });
-      return jsonResponse(res, 429, {
-        error: {
-          message: `Quota exceeded: ${exceeded.used}/${exceeded.limit} requests (${exceeded.period}). Resets ${exceeded.resetsIn}.`,
-          type: "quota_exceeded",
-          quota: exceeded,
-        },
-      });
-    }
+  const overQuota = exceededQuota(req);
+  if (overQuota) {
+    const { message, ...quota } = overQuota;
+    return jsonResponse(res, 429, { error: { message, type: "quota_exceeded", quota } });
   }
 
   // #467 / ADR 0021: the request is about to be SERVED, and any tools it declared are being
@@ -5478,6 +5546,15 @@ async function handleRequest(req, res) {
     return handleChatCompletions(req, res);
   }
 
+  if (pathname === "/mcp" && webToolsChild) {
+    // WebFetch makes requests FROM this host: never for a caller OCP cannot name, even where anonymous
+    // chat is allowed. Admin, a named key, the shared key or a trusted loopback caller only.
+    if (!(authIsAdmin || authKeyId !== null || authKeyName === "shared" || isTrustedLocal)) {
+      return jsonResponse(res, 403, { error: { message: "Forbidden: the web tools need an API key", type: "forbidden" } });
+    }
+    return handleWebToolsMcp(req, res);
+  }
+
   // GET /health — comprehensive diagnostics
   if (req.url === "/health") {
     let binaryOk = false;
@@ -5920,6 +5997,7 @@ function gracefulShutdown(signal) {
   // 2. Clear intervals/timers
   clearInterval(authCheckInterval);
   clearInterval(cacheCleanupInterval);
+  if (webToolsChild) webToolsChild.stop();
   if (tuiReapInterval) clearInterval(tuiReapInterval);
   closeDb();
 
@@ -6134,6 +6212,11 @@ server.listen(PORT, BIND_ADDRESS, () => {
   _listening = true;
   const bindMsg = BIND_ADDRESS === "0.0.0.0" ? `http://0.0.0.0:${PORT} (LAN mode)` : `http://127.0.0.1:${PORT}`;
   console.log(`openclaw-claude-proxy v${VERSION} listening on ${bindMsg}`);
+  if (webToolsChild) {
+    console.log(`Web tools at POST /mcp: ${[...WEB_TOOLS].join(", ")} (OCP_WEB_TOOLS)`);
+    // Start the child now, so the first call does not pay for it. A failure is logged and retried on the next call.
+    webToolsChild.ensure().catch((e) => logEvent("warn", "web_tools_child_start_failed", { message: e.message }));
+  }
   // ADR 0020: a token that did not parse is a name the operator BELIEVES they declared. Say so at
   // boot rather than at the 403, because the 403 arrives on someone else's screen. Not fatal — a
   // refusing boot would take the proxy down to fix a misspelling.

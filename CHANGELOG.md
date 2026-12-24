@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Claude Code's WebSearch and WebFetch as MCP tools at `POST /mcp`** ([ADR 0029](docs/adr/0029-web-tools-over-mcp.md)). Off unless `OCP_WEB_TOOLS=WebSearch,WebFetch` (either or both; an unknown name refuses to boot). One long-lived `claude mcp serve` child answers every call, so a call costs the search, not a CLI start (~4 s saved per call, measured). The child is never reachable: OCP sends it only `tools/call` for those two tools, with arguments rebuilt from validated fields, because `claude mcp serve` also offers Bash and Write and ignores `permissions.deny`. Same spawn environment as `-p` (#328 scrub, isolated HOME), and it never starts in the real HOME. Each tool call counts as one request toward the key's quota (429 when used up) and in `/api/usage`, under the tool's name. Anonymous callers get 403. `OCP_WEB_MAX_CONCURRENT` (default 2) caps calls in flight. Class B.2, ADR 0029. B.2 key snapshot: existing endpoints unchanged; new record `POST /mcp` (`initialize`) with `id`, `jsonrpc`, `result.protocolVersion`, `result.capabilities.tools.listChanged`, `result.serverInfo.name`, `result.serverInfo.version` (default profile, which now sets `OCP_WEB_TOOLS`; 404 `error` in the tui-pool profile).
+
 ## v3.46.1 — 2026-12-24
 
 ### Fixed
