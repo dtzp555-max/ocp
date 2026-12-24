@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v3.46.1 — 2026-12-24
+
 ### Fixed
 
 - **A `response_format` request reports real `usage` (#561, reported by @piyushsingariya).** It answered `0 / 0 / 0` while the CLI had reported its counts. The response, a refusal included, now carries the sum over the attempts this request spawned, and `stream_options.include_usage` sends the usage chunk. A cache hit, a request that shared another one's spawn, and TUI mode still report 0. Class B.1: OpenAI `CompletionUsage` and `ChatCompletionStreamOptions.include_usage`, authorized by ADR 0006; no field is added.
