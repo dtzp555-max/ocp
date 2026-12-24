@@ -8173,24 +8173,70 @@ posixLtTest(WIN32_SH_CLAUDE, "integration (#530): two identical concurrent reque
   }, U530_FAKE_SLOW);
 });
 
-// NOT covered by #530, pinned so the README's sentence about it is a measurement: the
-// structured-output path does not carry the spawn's counts, whatever the CLI reported. This fake
-// answers with schema-valid JSON AND a result that has usage.
-const U530_FAKE_JSON = `#!/bin/sh
+// #561: the structured-output path reports the counts too. A structured request can take several
+// attempts, each its own spawn, so the fake below answers in turn: the n-th spawn prints the n-th
+// line of its script, with counts that differ per attempt -- "first attempt only", "last attempt
+// only" and "sum" are then three different numbers.
+const u561Fake = (answers, delay = 0) => `#!/bin/sh
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi
-printf '%s\\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"{\\"ok\\":true}"}]}}'
-printf '%s\\n' '{"type":"result","usage":{"input_tokens":10,"cache_creation_input_tokens":20294,"cache_read_input_tokens":13673,"output_tokens":39}}'
+n=$(cat "$0.n" 2>/dev/null || echo 0); echo $((n+1)) > "$0.n"
+sleep ${delay}
+case $n in
+${answers.map(([text, i, w, r, o], k) => `${k === answers.length - 1 ? "*" : k}) printf '%s\\n' '${JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text }] } })}'
+   printf '%s\\n' '${JSON.stringify({ type: "result", usage: { input_tokens: i, cache_creation_input_tokens: w, cache_read_input_tokens: r, output_tokens: o } })}' ;;`).join("\n")}
+esac
 exit 0
 `;
-posixLtTest(WIN32_SH_CLAUDE, "integration (#530, not covered): a structured-output turn reports 0 and sends no usage chunk, whatever the CLI reported", async () => {
-  const rf = { response_format: { type: "json_object" } };
-  const [buffered, streamed] = await u530Boot({}, async (port) => [await u530Post(port, rf), await u530Post(port, { ...U530_INJECTED, ...rf })], U530_FAKE_JSON);
+const U561_GOOD = ['{"ok":true}', 10, 20294, 13673, 39];
+const U561_BAD = ["not json", 1, 200, 3000, 4];
+const U561_SUM = { prompt_tokens: 33977 + 3201, completion_tokens: 43, total_tokens: 33977 + 3201 + 43, prompt_tokens_details: { cached_tokens: 13673 + 3000 } };
+const U561_RF = { response_format: { type: "json_object" } };
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#561): a structured-output turn returns the CLI's counts, buffered and streamed", async () => {
+  const [buffered, streamed] = await u530Boot({}, async (port) => [await u530Post(port, U561_RF), await u530Post(port, { ...U530_INJECTED, ...U561_RF })], u561Fake([U561_GOOD]));
   const body = JSON.parse(buffered);
   assert.equal(body.choices[0].message.content, "{\"ok\":true}", `premise: the structured path answered — ${buffered.slice(0, 300)}`);
-  assert.deepEqual(body.usage, U530_ZERO);
+  assert.deepEqual(body.usage, U530_PLAIN);
   const chunks = u530Chunks(streamed);
-  assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no usage chunk — ${JSON.stringify(chunks)}`);
-  for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
+  assert.deepEqual(chunks.filter(u530IsUsageChunk).map((c) => c.usage), [U530_PLAIN], JSON.stringify(chunks));
+});
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#561): a retried structured turn reports the sum over its attempts", async () => {
+  await u530Boot({}, async (port, buf) => {
+    const body = JSON.parse(await u530Post(port, U561_RF));
+    assert.equal(body.choices[0].message.content, "{\"ok\":true}", JSON.stringify(body));
+    assert.ok(await ltWait(() => u530Log(buf, "claude_spawned").length === 2), `premise: two attempts — ${ltDiag(buf)}`);
+    assert.deepEqual(body.usage, U561_SUM);
+  }, u561Fake([U561_BAD, U561_GOOD]));
+});
+
+for (const stream of [false, true]) {
+  posixLtTest(WIN32_SH_CLAUDE, `integration (#561): an exhausted structured turn's ${stream ? "streamed" : "buffered"} refusal reports the sum over its attempts`, async () => {
+    const want = { prompt_tokens: 6402, completion_tokens: 8, total_tokens: 6410, prompt_tokens_details: { cached_tokens: 6000 } };
+    await u530Boot({ OCP_STRUCTURED_MAX_ATTEMPTS: "2" }, async (port, buf) => {
+      const text = await u530Post(port, stream ? { ...U530_INJECTED, ...U561_RF } : U561_RF);
+      assert.ok(await ltWait(() => u530Log(buf, "claude_spawned").length === 2), `premise: two attempts — ${ltDiag(buf)}`);
+      if (stream) {
+        const chunks = u530Chunks(text);
+        assert.ok(chunks.some((c) => c.choices[0]?.delta?.refusal), `premise: a refusal — ${text.slice(0, 400)}`);
+        assert.deepEqual(chunks.filter(u530IsUsageChunk).map((c) => c.usage), [want], JSON.stringify(chunks));
+      } else {
+        const body = JSON.parse(text);
+        assert.ok(body.choices[0].message.refusal, `premise: a refusal — ${text.slice(0, 400)}`);
+        assert.deepEqual(body.usage, want);
+      }
+    }, u561Fake([U561_BAD]));
+  });
+}
+
+posixLtTest(WIN32_SH_CLAUDE, "integration (#561): two identical concurrent structured requests share one spawn — only the one that ran it reports usage", async () => {
+  await u530Boot({}, async (port, buf) => {
+    const bodies = (await Promise.all([u530Post(port, U561_RF), u530Post(port, U561_RF)])).map((t) => JSON.parse(t));
+    assert.ok(await ltWait(() => u530Log(buf, "claude_ok").length === 1), `premise: one claude_ok — ${ltDiag(buf)}`);
+    assert.equal(u530Log(buf, "claude_spawned").length, 1, `premise: one shared spawn — ${ltDiag(buf)}`);
+    const usages = bodies.map((b) => b.usage).sort((x, y) => y.total_tokens - x.total_tokens);
+    assert.deepEqual(usages, [U530_PLAIN, U530_ZERO]);
+  }, u561Fake([U561_GOOD], 2));
 });
 
 // NOT covered by #530 either: a TUI-mode turn is read from the pane's transcript, not from the -p
@@ -8213,6 +8259,29 @@ posixLtTest(WIN32_SH_CLAUDE, "integration (#530, not covered): a TUI-mode turn r
       assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no usage chunk — ${JSON.stringify(chunks)}`);
       for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
     } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "u530-tui", 5000); }
+  } finally { _ltRmRetry(dir); _ltRmRetry(home); }
+});
+
+// The structured path has its own call into the TUI lane. runStructuredCompletion hands every attempt
+// a usage object as a sixth argument, and callClaudeTui's sixth parameter is its stream context, so the
+// wrapper between them is load-bearing: without it this request is a 500.
+posixLtTest(WIN32_SH_CLAUDE, "integration (#561): a TUI-mode structured turn answers and reports 0, buffered and streamed", async () => {
+  const dir = ltMkdir(); const home = ltMkdir(); const fake = ltFake(dir);
+  const tmux = ltTuiTmux(dir, '{"ok":true}');
+  try {
+    const { child, buf, port } = await ltBootFresh({ ...tmux.env, CLAUDE_BIN: fake, HOME: home }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on")), `— ${ltDiag(buf)}`);
+      const body = JSON.parse(await u530Post(port, { ...U561_RF, messages: [{ role: "user", content: "ping" }] }));
+      assert.equal(body.choices?.[0]?.message.content, '{"ok":true}', `premise: the TUI lane answered — ${JSON.stringify(body)} ${ltDiag(buf)}`);
+      assert.ok(tmux.calls().some((c) => c.startsWith("new-session ")), `premise: the stub tmux booted the pane — ${JSON.stringify(tmux.calls())}`);
+      assert.deepEqual(body.usage, U530_ZERO);
+
+      const chunks = u530Chunks(await u530Post(port, { ...U530_INJECTED, ...U561_RF, messages: [{ role: "user", content: "ping again" }] }));
+      assert.equal(chunks.map((c) => c.choices[0]?.delta?.content || "").join(""), '{"ok":true}', `premise: the streamed turn answered — ${JSON.stringify(chunks)}`);
+      assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no usage chunk — ${JSON.stringify(chunks)}`);
+      for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "u561-tui", 5000); }
   } finally { _ltRmRetry(dir); _ltRmRetry(home); }
 });
 

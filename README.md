@@ -294,7 +294,6 @@ The four names on the right are the `claude_ok` log fields of § "Per-request to
 | case | why |
 |---|---|
 | a response-cache hit, and a request that shared another request's spawn (§ Response Cache, singleflight) | this request spent nothing upstream, and replaying the original counts would overstate its cost and context use |
-| a structured-output request (`response_format`, `json_mode`), including a refusal | not wired; one such request can take several spawns |
 | TUI mode (`CLAUDE_TUI_MODE=true`) | the turn does not go through the `-p` event stream the counts are read from |
 | a spawn whose CLI reported no usage | there is nothing to report |
 
@@ -640,7 +639,7 @@ A reply that carries **more than one** top-level JSON value (e.g. `Schema: {…}
 
 `message.content` for a structured request is the raw JSON string only — no fences, no reasoning, no wrapper. Non-structured requests are completely unaffected (normal conversational behaviour, streaming included). This is a Class B.1 endpoint extension authorized by ADR 0006; the pure logic lives in [`lib/structured-output.mjs`](./lib/structured-output.mjs) and is unit-tested in `test-features.mjs`.
 
-`usage` on a structured request is always 0, and a stream with `stream_options.include_usage` gets no usage chunk: the counts of its spawns are not reported to the client (§ "`usage` and `stream_options.include_usage`"). They are on the `claude_ok` log lines.
+A structured request can take several attempts, each its own spawn. Its `usage` (and the usage chunk under `stream_options.include_usage`), on the answer and on a refusal alike, is the sum over the attempts whose CLI reported a count. A cache hit, a request that shared another one's spawn, and TUI mode report 0 (§ "`usage` and `stream_options.include_usage`").
 
 **Caching & cost.** A structured request can cost up to `OCP_STRUCTURED_MAX_ATTEMPTS` metered `claude` spawns — each retry is a fresh spawn, burning subscription-window quota today and metered credits if the (currently **paused**) 2026-06-15 billing split re-lands (see the billing-policy status note in [How It Works](#how-it-works)) — so this feature adds cost-attack surface. Two guards bound it: (a) identical **concurrent** structured requests share one flight (single-flight dedup, so N callers ≠ N× spawns), and (b) when `CLAUDE_CACHE_TTL > 0`, a **validated** result is cached on a **structured-keyed** hash (the `response_format`/schema is folded into the key, so a JSON reply never collides with the conversational answer and different schemas never share a slot). A refusal is never cached. Operators concerned about cost can lower `OCP_STRUCTURED_MAX_ATTEMPTS` to `1` (no retries) or gate the surface behind per-key quotas (`/api/keys/:id/quota`).
 ## Images / Multimodal (Vision)
