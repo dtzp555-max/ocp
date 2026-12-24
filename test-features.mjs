@@ -8262,6 +8262,29 @@ posixLtTest(WIN32_SH_CLAUDE, "integration (#530, not covered): a TUI-mode turn r
   } finally { _ltRmRetry(dir); _ltRmRetry(home); }
 });
 
+// The structured path has its own call into the TUI lane. runStructuredCompletion hands every attempt
+// a usage object as a sixth argument, and callClaudeTui's sixth parameter is its stream context, so the
+// wrapper between them is load-bearing: without it this request is a 500.
+posixLtTest(WIN32_SH_CLAUDE, "integration (#561): a TUI-mode structured turn answers and reports 0, buffered and streamed", async () => {
+  const dir = ltMkdir(); const home = ltMkdir(); const fake = ltFake(dir);
+  const tmux = ltTuiTmux(dir, '{"ok":true}');
+  try {
+    const { child, buf, port } = await ltBootFresh({ ...tmux.env, CLAUDE_BIN: fake, HOME: home }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on")), `— ${ltDiag(buf)}`);
+      const body = JSON.parse(await u530Post(port, { ...U561_RF, messages: [{ role: "user", content: "ping" }] }));
+      assert.equal(body.choices?.[0]?.message.content, '{"ok":true}', `premise: the TUI lane answered — ${JSON.stringify(body)} ${ltDiag(buf)}`);
+      assert.ok(tmux.calls().some((c) => c.startsWith("new-session ")), `premise: the stub tmux booted the pane — ${JSON.stringify(tmux.calls())}`);
+      assert.deepEqual(body.usage, U530_ZERO);
+
+      const chunks = u530Chunks(await u530Post(port, { ...U530_INJECTED, ...U561_RF, messages: [{ role: "user", content: "ping again" }] }));
+      assert.equal(chunks.map((c) => c.choices[0]?.delta?.content || "").join(""), '{"ok":true}', `premise: the streamed turn answered — ${JSON.stringify(chunks)}`);
+      assert.equal(chunks.filter(u530IsUsageChunk).length, 0, `no usage chunk — ${JSON.stringify(chunks)}`);
+      for (const c of chunks) assert.equal(c.usage, null, JSON.stringify(c));
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "u561-tui", 5000); }
+  } finally { _ltRmRetry(dir); _ltRmRetry(home); }
+});
+
 console.log("\n#512 PR 2: one content block per message, append-only:");
 
 // An agent conversation as two consecutive requests: step N ends on two parallel tool results; step
