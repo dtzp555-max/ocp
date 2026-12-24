@@ -57,7 +57,7 @@ import { parseAllowedHosts, parseAuthority, matchesDeclared, evaluateOriginGate,
 import { classifyToolRequest, countDeclaredTools } from "./lib/tool-support.mjs";
 import { isUpstreamRateLimit, retryAfterSeconds } from "./lib/upstream-errors.mjs";
 import { listUnhonouredFields, CACHE_KEY_ONLY, cliEffort } from "./lib/unhonoured-fields.mjs";
-import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage } from "./lib/cli-usage.mjs";
+import { summarizeResultUsage, summarizeRateLimitEvent, toOpenAIUsage, addOpenAIUsage } from "./lib/cli-usage.mjs";
 import { selectCredential } from "./lib/credential-source.mjs";
 import { validateTools, extractBridgeToolUses, extractAssistantText, toolUsesToOpenAI, renderToolTurn,
          endsWithToolResult, TOOL_CONTINUATION_NOTE, TOOL_CONTINUATION_SYSTEM_NOTE, TOOL_PREFIX, buildBridgeConfig } from "./lib/tool-calling.mjs";
@@ -3880,23 +3880,24 @@ function streamToolCallsAsSSE(res, id, model, content, toolCalls, usage = null) 
   res.end();
 }
 
-function refusalResponse(res, id, model, refusal) {
+function refusalResponse(res, id, model, refusal, usage = null) {
   jsonResponse(res, 200, {
     id, object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message: { role: "assistant", content: null, refusal }, finish_reason: "stop" }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   });
 }
 
 // Streaming form of refusalResponse: a role chunk, a `refusal` delta, then the stop chunk.
-function streamRefusalAsSSE(res, id, model, refusal) {
+function streamRefusalAsSSE(res, id, model, refusal, usage = null) {
   const created = Math.floor(Date.now() / 1000);
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no" });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { refusal }, finish_reason: null }] });
   sendSSE(res, { id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+  sendUsageChunk(res, id, created, model, usage); // #561
   res.write("data: [DONE]\n\n");
   res.end();
 }
@@ -4552,12 +4553,14 @@ function structuredAttemptMessages(messages, structured, attempt, lastErr = STRU
   return [...messages, { role: "system", content: structuredSystemInstruction(structured, attempt, lastErr) }];
 }
 
-async function runStructuredCompletion(upstreamCall, model, messages, conversationId, keyName, res, structured) {
+async function runStructuredCompletion(upstreamCall, model, messages, conversationId, keyName, res, structured, spent) {
   let lastErr = STRUCTURED_FIRST_ERR;
   let lastRaw = "";
   for (let attempt = 0; attempt < STRUCTURED_MAX_ATTEMPTS; attempt++) {
     const augmented = structuredAttemptMessages(messages, structured, attempt, lastErr);
-    const raw = await upstreamCall(model, augmented, conversationId, keyName, res);
+    const attemptUsage = {}; // fresh per attempt, so no spawn is counted twice
+    const raw = await upstreamCall(model, augmented, conversationId, keyName, res, attemptUsage);
+    spent.usage = addOpenAIUsage(spent.usage, attemptUsage.usage); // #561
     lastRaw = raw;
     const extracted = extractJsonPayload(raw, { whole: structured.mode === "json_object" });
     if (!extracted.ok) {
@@ -5105,7 +5108,13 @@ async function handleChatCompletions(req, res) {
         }
       } catch (e) { logEvent("error", "cache_check_failed", { error: e.message }); }
     }
-    const upstreamCall = TUI_MODE ? callClaudeTui : (m, msgs, c, k, r) => callClaude(m, msgs, c, k, r, { effort });
+    // The TUI lane reports no counts, and callClaudeTui's sixth parameter is its stream context:
+    // the usage object must not reach it.
+    const upstreamCall = TUI_MODE ? (m, msgs, c, k, r) => callClaudeTui(m, msgs, c, k, r)
+      : (m, msgs, c, k, r, usageOut) => callClaude(m, msgs, c, k, r, { effort, usageOut });
+    // #561: summed over the attempts THIS request spawned. A cache hit and a singleflight follower
+    // spawn nothing, so theirs stays null and they report 0.
+    const spent = { usage: null };
     // Stampede protection (PR #153 review, finding 5): a structured request can cost up to
     // STRUCTURED_MAX_ATTEMPTS metered spawns, so N identical concurrent requests (Home Assistant
     // firing several AI Tasks at once) must NOT each pay N× — they share one flight. We dedup every
@@ -5117,7 +5126,7 @@ async function handleChatCompletions(req, res) {
       ? cacheHash(cacheModel, messages, { keyId: req._authKeyId, temperature: parsed.temperature, max_tokens: parsed.max_tokens, top_p: parsed.top_p, effort, structured, configEpoch: CONFIG_EPOCH })
       : null;
     const runStructured = async () => {
-      const c = await runStructuredCompletion(upstreamCall, model, messages, conversationId, req._authKeyName, res, structured);
+      const c = await runStructuredCompletion(upstreamCall, model, messages, conversationId, req._authKeyName, res, structured, spent);
       if (structuredHash) { try { setCachedResponse(structuredHash, model, c); } catch (e) { logEvent("error", "cache_write_failed", { error: e.message }); } }
       return c;
     };
@@ -5130,8 +5139,8 @@ async function handleChatCompletions(req, res) {
           }, (err) => err instanceof RequestDisconnectedError && !res.destroyed)
         : await runStructured();
       const id = `chatcmpl-${randomUUID()}`;
-      if (stream) streamStringAsSSE(res, id, model, content);
-      else completionResponse(res, id, model, content);
+      if (stream) streamStringAsSSE(res, id, model, content, spent.usage);
+      else completionResponse(res, id, model, content, spent.usage);
       try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model, promptChars: promptCharsS, responseChars: content.length, elapsedMs: Date.now() - t0s, success: true }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); }
       return;
     } catch (err) {
@@ -5145,8 +5154,8 @@ async function handleChatCompletions(req, res) {
         logEvent("warn", "structured_failed", { reason: err.reason });
         const id = `chatcmpl-${randomUUID()}`;
         const refusal = `Could not produce a response matching the requested response_format after ${STRUCTURED_MAX_ATTEMPTS} attempts (${sanitizeError(err.reason)}).`;
-        if (stream) streamRefusalAsSSE(res, id, model, refusal);
-        else refusalResponse(res, id, model, refusal);
+        if (stream) streamRefusalAsSSE(res, id, model, refusal, spent.usage);
+        else refusalResponse(res, id, model, refusal, spent.usage);
         return;
       }
       return respondUpstreamError(res, err);
