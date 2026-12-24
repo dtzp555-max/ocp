@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A `response_format` request reports real `usage` (#561, reported by @piyushsingariya).** It answered `0 / 0 / 0` while the CLI had reported its counts. The response, a refusal included, now carries the sum over the attempts this request spawned, and `stream_options.include_usage` sends the usage chunk. A cache hit, a request that shared another one's spawn, and TUI mode still report 0. Class B.1: OpenAI `CompletionUsage` and `ChatCompletionStreamOptions.include_usage`, authorized by ADR 0006; no field is added.
+
 ## v3.46.0 — 2026-12-24
 
 - **Claude Opus 5.6 and Claude Sonnet 5.6** replace 5.5 in `models.json`; the `opus` and `sonnet` aliases follow. `claude-opus-5-5` and `claude-sonnet-5-5` stay accepted through `legacyAliases`, so a client pinned to either is now served by 5.6. Both new ids were run live on Claude Code 2.1.357 (1M context, 128K max output as the CLI reports them); older CLI versions were not tested. Class B.1: `GET /v1/models` lists different ids, shape unchanged.
