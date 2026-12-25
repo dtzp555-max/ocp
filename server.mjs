@@ -951,6 +951,7 @@ async function spawnWebToolsChild() {
   env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
   env.HOME = decision.home;
   if (process.platform === "win32") env.USERPROFILE = decision.home;
+  delete env.CLAUDE_CONFIG_DIR; // it would move the CLI's files, and the paths it reports, out of the isolated HOME
   env.CLAUDE_CODE_OAUTH_TOKEN = decision.token;
   const opts = { env, cwd: decision.home, stdio: ["pipe", "pipe", "pipe"] };
   if (process.platform === "win32") opts.windowsHide = true;

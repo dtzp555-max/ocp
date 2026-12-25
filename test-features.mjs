@@ -35020,7 +35020,12 @@ test("ADR 0029: hostPathHider removes every path under the child's HOME, whateve
   assert.equal(hide("EACCES: mkdir '/home/some.one/.ocp/spawn-home'"), `EACCES: mkdir '${WT_HIDDEN}'`);
   for (const t of ["see /home/some.one/notes and https://a.io/.ocp/spawn-home/x", "/home/someXone/.ocp/spawn-home/x"]) assert.equal(hide(t), t);
   const win = wtHider(["C:\\Users\\some.one/.ocp/spawn-home"]);
-  assert.equal(win(answer("C:\\Users\\some.one\\.ocp\\spawn-home\\.claude\\x.pdf").split("]")[0]), answer(WT_HIDDEN).split("]")[0]);
+  const winSaved = "C:\\Users\\some.one\\.ocp\\spawn-home\\.claude\\x.pdf";
+  // the path as it stands inside the JSON string has doubled backslashes; the hidden form has none
+  assert.equal(win(answer(winSaved)), answer(WT_HIDDEN), "the text after the path survives");
+  assert.equal(win(`EACCES: mkdir '${winSaved}'`), `EACCES: mkdir '${WT_HIDDEN}'`, "a plain message has single ones");
+  const t0 = Date.now(); hide("/".repeat(200_000));
+  assert.ok(Date.now() - t0 < 2_000, "a long run of slashes is not rescanned from every position (it took 15 s)");
 });
 
 test("ADR 0029: shapeResult hides a path before it caps the text, so a cut path cannot slip through", () => {
@@ -35149,7 +35154,7 @@ const fs = require("fs"); const log = process.env.WT_LOG;
 const admin = process.env.WT_ADMIN_FP; // sha256 of the admin key: the key itself must not be here to compare with
 const sha = (v) => require("crypto").createHash("sha256").update(v).digest("hex");
 fs.appendFileSync(log, JSON.stringify({ argv: process.argv.slice(2), home: fs.realpathSync(process.env.HOME), cwd: process.cwd(),
-  hasToken: !!process.env.CLAUDE_CODE_OAUTH_TOKEN, adminKeyIn: admin ? Object.keys(process.env).filter((k) => sha(process.env[k]) === admin).sort() : null }) + "\\n");
+  hasToken: !!process.env.CLAUDE_CODE_OAUTH_TOKEN, configDir: process.env.CLAUDE_CONFIG_DIR ?? null, adminKeyIn: admin ? Object.keys(process.env).filter((k) => sha(process.env[k]) === admin).sort() : null }) + "\\n");
 if (process.argv[2] !== "mcp" || process.argv[3] !== "serve") process.exit(0);
 let buf = "";
 process.stdin.setEncoding("utf8");
@@ -35254,7 +35259,7 @@ ltTest("integration (ADR 0029): the child runs in the isolated HOME and never se
   const dir = ltMkdir(); const fake = wtFake(dir); const log = join(dir, "wt.log");
   const admin = "wt-admin-key-0029-0123456789";
   const { child, buf } = await ltBootFresh({ CLAUDE_BIN: fake, WT_LOG: log, OCP_WEB_TOOLS: "WebSearch", CLAUDE_AUTH_MODE: "multi",
-    OCP_ADMIN_KEY: admin, WT_ALIAS: admin, WT_ADMIN_FP: createHash("sha256").update(admin).digest("hex"), CLAUDE_CODE_OAUTH_TOKEN: WT_TOKEN }, dir);
+    OCP_ADMIN_KEY: admin, CLAUDE_CONFIG_DIR: join(dir, "elsewhere"), WT_ALIAS: admin, WT_ADMIN_FP: createHash("sha256").update(admin).digest("hex"), CLAUDE_CODE_OAUTH_TOKEN: WT_TOKEN }, dir);
   try {
     assert.ok(await ltWait(() => wtLog(log).some((e) => e.argv?.[0] === "mcp") || buf.exit != null), ltDiag(buf));
     const c = wtLog(log).find((e) => e.argv?.[0] === "mcp");
@@ -35263,6 +35268,9 @@ ltTest("integration (ADR 0029): the child runs in the isolated HOME and never se
     assert.deepEqual(c.adminKeyIn, [], "no variable of the child holds the admin key (#328)");
     assert.notEqual(c.home, _ltRealpath(ltResolveHome({}, dir)), "HOME is not the server's own HOME");
     assert.equal(c.home, c.cwd, "HOME is the isolated directory the child runs in");
+    const probe = wtLog(log).find((e) => e.argv?.[0] === "auth");
+    assert.equal(probe?.configDir, join(dir, "elsewhere"), "the server did have CLAUDE_CONFIG_DIR (control)");
+    assert.equal(c.configDir, null, "nothing moves the child's files out of that directory");
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
 });
 
