@@ -85,7 +85,7 @@ The #343 sweep looked for the #339 shape — a correct, well-tested helper whose
 | helper | call site(s) | wiring pinned | evidence / why-not |
 |---|---|---|---|
 | `applyRequestVerdictTtl` | `server.mjs:1233` (`/health` via effectiveAuthStatus) | YES | #341 |
-| `scrubInboundAuthEnv` | `server.mjs:167/174/1259/1614/2890`, `lib/tui/session.mjs:442/677`, `setup.mjs:71/153/177` | PARTLY | #328 pins the child env at the server/setup sites; the TUI pane alias site (`lib/tui/session.mjs:442`) is unpinned — its own consequence |
+| `scrubInboundAuthEnv` | `server.mjs:167/174/1259/1614/2890`, `lib/tui/session.mjs:442/677`, `setup.mjs:71/153/177` | PARTLY | #328 pins the child env at the server/setup sites; the `claude mcp serve` child (`spawnWebToolsChild`) is pinned by *"the child runs in the isolated HOME and never sees OCP's admin key"*; the TUI pane alias site (`lib/tui/session.mjs:442`) is unpinned — its own consequence |
 | `orderLabelsLastGoodFirst` | `server.mjs:2886` (keychain label order) | NO | performance-only — a drop costs one extra `security` exec, never a wrong answer |
 | `createTtlCache` | `server.mjs:2879` (keychain read cache) | NO | performance-only — re-reading the keychain per spawn is slower, never wrong |
 | `createSerialMutex` | `server.mjs:673` (real-HOME fallback serialization) | NO | a drop would race two fallbacks — low blast radius, recorded not pinned |

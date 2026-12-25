@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **`OCP_WEB_TOOLS` refuses `constructor`, `toString` and other `Object.prototype` names** like any unknown tool name. They passed the boot check, and `tools/list` then failed. Only the operator sets this variable. New test: the `claude mcp serve` child runs in the isolated HOME and never sees OCP's admin key. Follow-up to #562 (ADR 0029, Class B.2); no response change.
+
 ## v3.47.0 — 2026-12-25
 
 ### Added

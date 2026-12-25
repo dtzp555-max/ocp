@@ -34983,6 +34983,7 @@ test("ADR 0029: parseWebTools maps CLI names to MCP tools and refuses unknown na
   assert.throws(() => wtParse("Bash"), /unknown tool "Bash"/);
   assert.throws(() => wtParse("WebSearch,Read"), /unknown tool "Read"/);
   assert.throws(() => wtParse("websearch"), /unknown tool/, "names are exact: a lowercase typo must not pass");
+  for (const n of ["constructor", "toString", "__proto__"]) assert.throws(() => wtParse(n), /unknown tool/, `${n} is on Object.prototype, not a tool`);
 });
 
 test("ADR 0029: argument validation rebuilds only named fields and refuses the rest", () => {
@@ -35119,7 +35120,10 @@ testAsync("ADR 0029: CliMcpChild refuses beyond maxInFlight + maxQueue instead o
 // and appends every argv and message it receives to a log the test reads back.
 const WT_FAKE_SERVE = `#!/usr/bin/env node
 const fs = require("fs"); const log = process.env.WT_LOG;
-fs.appendFileSync(log, JSON.stringify({ argv: process.argv.slice(2) }) + "\\n");
+const admin = process.env.WT_ADMIN_FP; // sha256 of the admin key: the key itself must not be here to compare with
+const sha = (v) => require("crypto").createHash("sha256").update(v).digest("hex");
+fs.appendFileSync(log, JSON.stringify({ argv: process.argv.slice(2), home: fs.realpathSync(process.env.HOME), cwd: process.cwd(),
+  hasToken: !!process.env.CLAUDE_CODE_OAUTH_TOKEN, adminKeyIn: admin ? Object.keys(process.env).filter((k) => sha(process.env[k]) === admin).sort() : null }) + "\\n");
 if (process.argv[2] !== "mcp" || process.argv[3] !== "serve") process.exit(0);
 let buf = "";
 process.stdin.setEncoding("utf8");
@@ -35216,6 +35220,23 @@ ltTest("integration (ADR 0029): the child never starts in the real HOME: neither
       assert.equal(wtLog(log).filter((e) => e.argv?.[0] === "mcp").length, 0, "no `claude mcp serve` was started");
     } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
   }
+});
+
+ltTest("integration (ADR 0029): the child runs in the isolated HOME and never sees OCP's admin key, under its own name or an alias", async () => {
+  if (!LT_POSIX) return;
+  const dir = ltMkdir(); const fake = wtFake(dir); const log = join(dir, "wt.log");
+  const admin = "wt-admin-key-0029-0123456789";
+  const { child, buf } = await ltBootFresh({ CLAUDE_BIN: fake, WT_LOG: log, OCP_WEB_TOOLS: "WebSearch", CLAUDE_AUTH_MODE: "multi",
+    OCP_ADMIN_KEY: admin, WT_ALIAS: admin, WT_ADMIN_FP: createHash("sha256").update(admin).digest("hex"), CLAUDE_CODE_OAUTH_TOKEN: WT_TOKEN }, dir);
+  try {
+    assert.ok(await ltWait(() => wtLog(log).some((e) => e.argv?.[0] === "mcp") || buf.exit != null), ltDiag(buf));
+    const c = wtLog(log).find((e) => e.argv?.[0] === "mcp");
+    assert.ok(c, ltDiag(buf));
+    assert.equal(c.hasToken, true, "the fake reads its environment (control for the absence below)");
+    assert.deepEqual(c.adminKeyIn, [], "no variable of the child holds the admin key (#328)");
+    assert.notEqual(c.home, _ltRealpath(ltResolveHome({}, dir)), "HOME is not the server's own HOME");
+    assert.equal(c.home, c.cwd, "HOME is the isolated directory the child runs in");
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
 });
 
 ltTest("integration (ADR 0029): without OCP_WEB_TOOLS there is no /mcp and no child; a typo refuses to boot", async () => {
