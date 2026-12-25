@@ -44,7 +44,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createServer } from "node:http";
 import { spawn, execFile, execFileSync, spawnSync } from "node:child_process";
 import { randomUUID, timingSafeEqual, createHash as cryptoCreateHash } from "node:crypto";
-import { readFileSync, readdirSync, accessSync, existsSync, constants, chmodSync, statSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { readFileSync, readdirSync, accessSync, existsSync, constants, chmodSync, statSync, mkdirSync, writeFileSync, rmSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
@@ -68,7 +68,7 @@ import { TuiPanePool, resolvePoolSize, POOL_MAX_SIZE } from "./lib/tui/pool.mjs"
 import { TuiDeltaAssembler, DEFAULT_HOLDBACK_CHARS, resolveStreamHoldback } from "./lib/tui/stream.mjs";
 import { createSerialMutex, createTtlCache, orderLabelsLastGoodFirst, scrubInboundAuthEnv, applyRequestVerdictTtl } from "./lib/spawn-auth.mjs";
 import { makeResolveSpawnToken } from "./lib/spawn-token.mjs";
-import { parseWebTools, CliMcpChild, handleMcpPost } from "./lib/web-tools.mjs";
+import { parseWebTools, CliMcpChild, handleMcpPost, hostPathHider } from "./lib/web-tools.mjs";
 import { classifyCapabilityProbe, capabilityBootError } from "./lib/claude-capability.mjs";
 import { hasImageContent, buildImageBlocks, buildStreamJsonInput, MultimodalError } from "./lib/multimodal.mjs";
 import { parsePositiveInt } from "./lib/env.mjs";
@@ -951,12 +951,21 @@ async function spawnWebToolsChild() {
   env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
   env.HOME = decision.home;
   if (process.platform === "win32") env.USERPROFILE = decision.home;
+  delete env.CLAUDE_CONFIG_DIR; // it would move the CLI's files, and the paths it reports, out of the isolated HOME
   env.CLAUDE_CODE_OAUTH_TOKEN = decision.token;
   const opts = { env, cwd: decision.home, stdio: ["pipe", "pipe", "pipe"] };
   if (process.platform === "win32") opts.windowsHide = true;
   const proc = spawn(CLAUDE, ["mcp", "serve"], opts);
-  await new Promise((resolve, reject) => { proc.once("spawn", resolve); proc.once("error", reject); });
+  // Node's message names the binary's full path, and this one reaches the client: keep only the code.
+  await new Promise((resolve, reject) => { proc.once("spawn", resolve); proc.once("error", (e) => reject(new Error(`could not start the claude CLI (${e.code})`))); });
   return proc;
+}
+
+// The CLI may print the isolated HOME as given or with symlinks resolved.
+function webToolsHomeDirs() {
+  const dirs = [SPAWN_HOME_DIR];
+  try { dirs.push(`${realpathSync(homedir())}/.ocp/spawn-home`); } catch { /* the first form still applies */ }
+  return dirs;
 }
 
 // Tagged error so callers can map this single overflow case to HTTP 429 (every OTHER throw stays
@@ -1156,6 +1165,7 @@ const webToolsChild = WEB_TOOLS.size
   ? new CliMcpChild({ spawnChild: spawnWebToolsChild, log: (...a) => logEvent(...a), clientInfo: { name: "ocp", version: VERSION },
       maxInFlight: parseIntEnv("OCP_WEB_MAX_CONCURRENT", 2) })
   : null;
+const hideWebToolsPaths = hostPathHider(webToolsHomeDirs());
 const START_TIME = Date.now();
 
 // ── Structured logging helper ───────────────────────────────────────────
@@ -4640,7 +4650,7 @@ async function handleWebToolsMcp(req, res) {
       if (body.length > 65536) return jsonResponse(res, 413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "request too large (max 65536 characters)" } });
     }
   } catch { if (!res.headersSent) { try { res.writeHead(400); res.end(); } catch {} } return; }
-  const r = await handleMcpPost(body, { enabled: WEB_TOOLS, child: webToolsChild, version: VERSION, log: (...a) => logEvent(...a), keyName: req._authKeyName,
+  const r = await handleMcpPost(body, { enabled: WEB_TOOLS, child: webToolsChild, version: VERSION, log: (...a) => logEvent(...a), keyName: req._authKeyName, hide: hideWebToolsPaths,
     quota: () => exceededQuota(req)?.message ?? null,
     record: ({ tool, ...u }) => { try { recordUsage({ keyId: req._authKeyId, keyName: req._authKeyName, model: tool, ...u }); } catch (e) { logEvent("error", "usage_record_failed", { error: e.message }); } } });
   if (!r.body) { res.writeHead(r.status); res.end(); return; }

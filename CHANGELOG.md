@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **`web_fetch` on `POST /mcp` no longer shows a path of the OCP host.** Claude Code saves a fetched PDF on the host and names the file in its answer, so the client got an absolute path with the operator's user name. Any path under the child's HOME now reads `<file on the OCP host>`, in results and errors, and a CLI that cannot start is reported without its path. The `claude mcp serve` child no longer inherits `CLAUDE_CONFIG_DIR`, which would move its files out of that HOME. A PDF's text still cannot be read this way. Only servers with `OCP_WEB_TOOLS` set were affected (v3.47.0, v3.47.1). Class B.2, ADR 0029; response shape unchanged.
+
 ## v3.47.1 — 2026-12-25
 
 ### Fixed

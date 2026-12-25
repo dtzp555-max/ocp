@@ -64,6 +64,9 @@ or forwarding a client's `tools/call` to it, would hand any caller a shell on th
    Bodies over 64 KiB answer 413.
 7. **Bounded.** `OCP_WEB_MAX_CONCURRENT` calls at once (default 2), 8 more wait, the rest are refused
    at once; 120 s per call. Results keep text content only, capped at 100 000 characters.
+   A path under the child's HOME is replaced by `<file on the OCP host>`: the CLI names files it saves
+   there (a fetched PDF, for example), a client cannot open them, and the path holds the operator's
+   user name.
 8. **Metered like a chat request.** A `tools/call` that passed validation counts as ONE request, on the
    same per-key daily/weekly/monthly quota as `/v1/chat/completions`: a key over its quota gets HTTP 429
    with a JSON-RPC error (-32000), and the child is not called. Every call handed to the child is one

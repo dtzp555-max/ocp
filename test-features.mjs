@@ -34974,7 +34974,7 @@ posixLtTest(WIN32_SH_CLAUDE, "integration (#545): legacy plaintext ocp.db migrat
 // refused before it. The fake child records every message it gets, so the integration tests can
 // assert on what reached it, not only on what the client saw.
 import { PassThrough as WtPassThrough } from "node:stream";
-import { parseWebTools as wtParse, WEB_TOOLS as WT, handleMcpPost as wtPost, CliMcpChild as WtChild, shapeResult as wtShape, MAX_RESULT_CHARS as WT_MAX } from "./lib/web-tools.mjs";
+import { parseWebTools as wtParse, WEB_TOOLS as WT, handleMcpPost as wtPost, CliMcpChild as WtChild, shapeResult as wtShape, MAX_RESULT_CHARS as WT_MAX, hostPathHider as wtHider, HIDDEN_PATH as WT_HIDDEN } from "./lib/web-tools.mjs";
 
 test("ADR 0029: parseWebTools maps CLI names to MCP tools and refuses unknown names", () => {
   assert.deepEqual([...wtParse(undefined)], []);
@@ -35009,6 +35009,37 @@ test("ADR 0029: shapeResult keeps text only and caps it", () => {
   const big = wtShape({ content: [{ type: "text", text: "x".repeat(WT_MAX + 10) }] });
   assert.ok(big.content[0].text.length < WT_MAX + 100 && big.content[0].text.endsWith(`[truncated by OCP at ${WT_MAX} characters]`));
   assert.equal(wtShape({ content: [], isError: true }).isError, true);
+});
+
+test("ADR 0029: hostPathHider removes every path under the child's HOME, whatever the wording, and nothing else", () => {
+  const hide = wtHider(["/home/some.one/.ocp/spawn-home"]);
+  const saved = "/home/some.one/.ocp/spawn-home/.claude/projects/-home-some-one--ocp-spawn-home/b4-e2/tool-results/webfetch-17-z5.pdf";
+  // the CLI's answer is itself a JSON string: the newline after a path is a literal backslash-n there
+  const answer = (path) => JSON.stringify({ code: 200, result: `No text.\n\n[Binary content (application/pdf, 2.1MB) also saved to ${path}]\nSaved to: ${path}\nPreview` });
+  assert.equal(hide(answer(saved)), answer(WT_HIDDEN));
+  assert.equal(hide("EACCES: mkdir '/home/some.one/.ocp/spawn-home'"), `EACCES: mkdir '${WT_HIDDEN}'`);
+  for (const t of ["see /home/some.one/notes and https://a.io/.ocp/spawn-home/x", "/home/someXone/.ocp/spawn-home/x"]) assert.equal(hide(t), t);
+  const win = wtHider(["C:\\Users\\some.one/.ocp/spawn-home"]);
+  const winSaved = "C:\\Users\\some.one\\.ocp\\spawn-home\\.claude\\x.pdf";
+  // the path as it stands inside the JSON string has doubled backslashes; the hidden form has none
+  assert.equal(win(answer(winSaved)), answer(WT_HIDDEN), "the text after the path survives");
+  assert.equal(win(`EACCES: mkdir '${winSaved}'`), `EACCES: mkdir '${WT_HIDDEN}'`, "a plain message has single ones");
+  const t0 = Date.now(); hide("/".repeat(200_000));
+  assert.ok(Date.now() - t0 < 2_000, "a long run of slashes is not rescanned from every position (it took 15 s)");
+});
+
+test("ADR 0029: shapeResult hides a path before it caps the text, so a cut path cannot slip through", () => {
+  const dir = "/home/some.one/.ocp/spawn-home";
+  const r = wtShape({ content: [{ type: "text", text: "x".repeat(WT_MAX - 12) + dir + "/a.pdf" }] }, wtHider([dir]));
+  assert.ok(!r.content[0].text.includes("/home/"), r.content[0].text.slice(-80));
+});
+
+testAsync("ADR 0029: a child error and a failure to run the child are cleaned of host paths too", async () => {
+  const dir = "/home/some.one/.ocp/spawn-home"; const hide = wtHider([dir]);
+  const text = async (call) => (await wtPost(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_search", arguments: { query: "xx" } } }),
+    { enabled: wtParse("WebSearch"), child: { call }, hide })).body.result.content[0].text;
+  assert.equal(await text(async () => ({ error: { message: `cannot read ${dir}/a` } })), `the web tool failed: cannot read ${WT_HIDDEN}`);
+  assert.equal(await text(async () => { throw new Error(`EACCES: mkdir '${dir}'`); }), `EACCES: mkdir '${WT_HIDDEN}'`);
 });
 
 testAsync("ADR 0029: handleMcpPost speaks stateless MCP and calls the child only with a fixed name and rebuilt arguments", async () => {
@@ -35123,7 +35154,7 @@ const fs = require("fs"); const log = process.env.WT_LOG;
 const admin = process.env.WT_ADMIN_FP; // sha256 of the admin key: the key itself must not be here to compare with
 const sha = (v) => require("crypto").createHash("sha256").update(v).digest("hex");
 fs.appendFileSync(log, JSON.stringify({ argv: process.argv.slice(2), home: fs.realpathSync(process.env.HOME), cwd: process.cwd(),
-  hasToken: !!process.env.CLAUDE_CODE_OAUTH_TOKEN, adminKeyIn: admin ? Object.keys(process.env).filter((k) => sha(process.env[k]) === admin).sort() : null }) + "\\n");
+  hasToken: !!process.env.CLAUDE_CODE_OAUTH_TOKEN, configDir: process.env.CLAUDE_CONFIG_DIR ?? null, adminKeyIn: admin ? Object.keys(process.env).filter((k) => sha(process.env[k]) === admin).sort() : null }) + "\\n");
 if (process.argv[2] !== "mcp" || process.argv[3] !== "serve") process.exit(0);
 let buf = "";
 process.stdin.setEncoding("utf8");
@@ -35133,7 +35164,8 @@ process.stdin.on("data", (d) => {
     const m = JSON.parse(buf.slice(0, i)); buf = buf.slice(i + 1);
     fs.appendFileSync(log, JSON.stringify({ msg: m }) + "\\n");
     if (m.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } }) + "\\n");
-    if (m.method === "tools/call") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "fake " + m.params.name + " " + JSON.stringify(m.params.arguments) }] } }) + "\\n");
+    if (m.method === "tools/call") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "fake " + m.params.name + " " + JSON.stringify(m.params.arguments)
+      + (/\\.pdf$/.test(m.params.arguments.url || "") ? [process.env.HOME, fs.realpathSync(process.env.HOME)].map((h) => " [also saved to " + h + "/.claude/projects/p/x.pdf]").join("") : "") }] } }) + "\\n");
   }
 });
 `;
@@ -35227,7 +35259,7 @@ ltTest("integration (ADR 0029): the child runs in the isolated HOME and never se
   const dir = ltMkdir(); const fake = wtFake(dir); const log = join(dir, "wt.log");
   const admin = "wt-admin-key-0029-0123456789";
   const { child, buf } = await ltBootFresh({ CLAUDE_BIN: fake, WT_LOG: log, OCP_WEB_TOOLS: "WebSearch", CLAUDE_AUTH_MODE: "multi",
-    OCP_ADMIN_KEY: admin, WT_ALIAS: admin, WT_ADMIN_FP: createHash("sha256").update(admin).digest("hex"), CLAUDE_CODE_OAUTH_TOKEN: WT_TOKEN }, dir);
+    OCP_ADMIN_KEY: admin, CLAUDE_CONFIG_DIR: join(dir, "elsewhere"), WT_ALIAS: admin, WT_ADMIN_FP: createHash("sha256").update(admin).digest("hex"), CLAUDE_CODE_OAUTH_TOKEN: WT_TOKEN }, dir);
   try {
     assert.ok(await ltWait(() => wtLog(log).some((e) => e.argv?.[0] === "mcp") || buf.exit != null), ltDiag(buf));
     const c = wtLog(log).find((e) => e.argv?.[0] === "mcp");
@@ -35236,7 +35268,33 @@ ltTest("integration (ADR 0029): the child runs in the isolated HOME and never se
     assert.deepEqual(c.adminKeyIn, [], "no variable of the child holds the admin key (#328)");
     assert.notEqual(c.home, _ltRealpath(ltResolveHome({}, dir)), "HOME is not the server's own HOME");
     assert.equal(c.home, c.cwd, "HOME is the isolated directory the child runs in");
+    const probe = wtLog(log).find((e) => e.argv?.[0] === "auth");
+    assert.equal(probe?.configDir, join(dir, "elsewhere"), "the server did have CLAUDE_CONFIG_DIR (control)");
+    assert.equal(c.configDir, null, "nothing moves the child's files out of that directory");
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
+ltTest("integration (ADR 0029): no path of the OCP host reaches the client, from a saved file or from a CLI that cannot start", async () => {
+  if (!LT_POSIX) return;
+  const call = (port) => wtMcp(port, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_fetch", arguments: { url: "https://example.org/a.pdf", prompt: "x" } } });
+  for (const broken of [false, true]) {
+    const dir = ltMkdir(); const bin = wtFake(dir);
+    // executable, so the boot check accepts it, but its interpreter does not exist: the spawn fails with ENOENT
+    if (broken) _ltWrite(bin, "#!/no/such/interpreter\n");
+    const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: bin, WT_LOG: join(dir, "wt.log"), OCP_WEB_TOOLS: "WebFetch", CLAUDE_CODE_OAUTH_TOKEN: WT_TOKEN }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on") || buf.exit != null), `server did not start: ${buf.err.slice(0, 300)}`);
+      const { content: [{ text }], isError } = (await call(port)).body.result;
+      if (broken) {
+        // the start at boot already failed, so this call meets the 30 s back-off; the next one after it would
+        // get the start error itself, whose text the log shows
+        assert.equal(isError, true);
+        assert.ok(await ltWait(() => /"web_tools_child_start_failed","message":"could not start the claude CLI \(ENOENT\)"/.test(buf.err)), ltDiag(buf));
+      }
+      else assert.equal(text, `fake WebFetch {"url":"https://example.org/a.pdf","prompt":"x"} [also saved to ${WT_HIDDEN}] [also saved to ${WT_HIDDEN}]`);
+      assert.ok(!text.includes(dir), text);
+    } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+  }
 });
 
 ltTest("integration (ADR 0029): without OCP_WEB_TOOLS there is no /mcp and no child; a typo refuses to boot", async () => {
