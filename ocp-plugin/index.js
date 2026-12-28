@@ -176,7 +176,7 @@ async function cmdTest() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        model: "claude-haiku-4-5-20251001",
+        model: "haiku", // an alias: a previous id is refused under OCP_LEGACY_MODELS=reject
         messages: [{ role: "user", content: "say ok" }],
         max_tokens: 5,
       }),
