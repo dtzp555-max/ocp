@@ -4751,7 +4751,7 @@ async function handleChatCompletions(req, res) {
   // it. Hashing the raw string would therefore keep serving the OLD model's answers under that
   // alias until TTL expiry, silently defeating the repoint (the #176 hazard, for aliases).
   // Resolving first also means "opus" and "claude-opus-5" correctly share one slot: identical
-  // spawn, identical answer. Only the cache KEY is resolved — `model` is still echoed back to
+  // spawn, identical answer (OCP_LEGACY_MODELS=pass resolves a previous id to itself: its own slot). Only the cache KEY is resolved — `model` is still echoed back to
   // the client verbatim, so the wire response is unchanged.
   // hasOwn, not a bare lookup: MODEL_MAP is a plain object, so `MODEL_MAP["constructor"]`
   // would return an inherited FUNCTION. Unreachable today (the VALID_MODELS gate below 400s
@@ -4782,7 +4782,7 @@ async function handleChatCompletions(req, res) {
 
   // Validate model against known models
   if (!VALID_MODELS.has(model)) {
-    if (Object.hasOwn(modelsConfig.legacyAliases, model)) { // only under OCP_LEGACY_MODELS=reject
+    if (LEGACY_MODELS === "reject" && Object.hasOwn(modelsConfig.legacyAliases, model)) {
       return jsonResponse(res, 400, { error: { message: `Model ${model} is a previous version, and this server refuses those (OCP_LEGACY_MODELS=reject). Valid models: ${[...VALID_MODELS].join(", ")}`, type: "invalid_request_error" } });
     }
     return jsonResponse(res, 400, { error: { message: `Unknown model: ${model}. Valid models: ${[...VALID_MODELS].join(", ")}`, type: "invalid_request_error" } });

@@ -10122,11 +10122,19 @@ ltTest("integration (#572): OCP_LEGACY_MODELS decides which --model a previous i
       const alias = await ran("opus");
       assert.equal(alias.status, 200, alias.text); assert.equal(alias.model, latest, `mode "${mode}": the alias runs the latest`);
       const old = await ran(legacy);
-      if (mode === "") { assert.equal(old.status, 200); assert.equal(old.model, null, "redirect: the same model, so the alias's cached answer"); }
+      if (mode === "") {
+        const odd = await ltPostStatus(port, { model: [legacy], messages: [{ role: "user", content: "x" }] });
+        assert.equal(odd.status, 400); assert.match(odd.text, /Unknown model/, "a one-element array reads as the id; the default must not claim to be in reject mode");
+        assert.equal(old.status, 200); assert.equal(old.model, null, "redirect: the same model, so the alias's cached answer"); }
       if (mode === "pass") { assert.equal(old.status, 200, old.text); assert.equal(old.model, expected, "pass: the CLI gets the id as sent"); }
       if (mode === "reject") {
         assert.equal(old.status, 400); assert.equal(old.model, null, "nothing was spawned");
         assert.match(JSON.parse(old.text).error.message, /is a previous version.*OCP_LEGACY_MODELS=reject/);
+        // OCP's own client must not depend on a previous id: the plugin's health check against this very server
+        const plugin = spawnSync(process.execPath, ["--input-type=module", "-e",
+          `const m = await import(${JSON.stringify(new URL("./ocp-plugin/index.js", import.meta.url).href)}); let h; m.default({ registerCommand: (c) => { h = c.handler; } }); console.log((await h({ args: "test" })).text);`],
+          { encoding: "utf8", timeout: 20_000, env: { ...process.env, OCP_PROXY_URL: `http://127.0.0.1:${port}` } });
+        assert.match(plugin.stdout, /✓ Proxy OK/, plugin.stdout + plugin.stderr);
         assert.match((await ltPostStatus(port, { model: "no-such-model", messages: [{ role: "user", content: "x" }] })).text, /Unknown model: no-such-model/);
       }
       const list = await (await fetch(`http://127.0.0.1:${port}/v1/models`)).json();

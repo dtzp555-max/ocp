@@ -460,8 +460,8 @@ try:
     d=json.loads(sys.stdin.read())
     print(', '.join(m['id'] for m in d.get('data', [])))
 except Exception:
-    print('claude-sonnet-4-6, claude-opus-4-6, claude-haiku-4-5-20251001')
-" 2>/dev/null || echo "claude-sonnet-4-6, claude-opus-4-6, claude-haiku-4-5-20251001")
+    print('sonnet, opus, haiku')
+" 2>/dev/null || echo "sonnet, opus, haiku")
 
   # Key display: truncate if longer than 16 chars to avoid screenshot leakage,
   # show explicit "(none)" in anonymous mode so users don't paste blank fields.
@@ -498,7 +498,7 @@ except Exception:
     echo "        models:"
     echo "          - name: OCP Sonnet"
     echo "            provider: openai"
-    echo "            model: claude-sonnet-4-6"
+    echo "            model: sonnet"
     echo "            apiBase: $base_url/v1"
     echo "            apiKey: $_key_display"
     echo "        (other model IDs: $_model_ids)"
@@ -797,7 +797,7 @@ PYEOF
   echo "  Running smoke test..."
   # Pick the first available model from /v1/models
   local smoke_model
-  smoke_model=$(echo "$models_out" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d['data'][0]['id'])" 2>/dev/null || echo "claude-haiku-4-5-20251001")
+  smoke_model=$(echo "$models_out" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d['data'][0]['id'])" 2>/dev/null || echo "haiku")
   local chat_payload="{\"model\":\"$smoke_model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with OK only.\"}],\"max_tokens\":10}"
   local chat_out chat_ok=0
   if [[ -n "$key" ]]; then

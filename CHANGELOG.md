@@ -4,7 +4,7 @@
 
 ### Added
 
-- **`OCP_LEGACY_MODELS`: keep a pinned model version pinned (#572, requested by @shahvirb).** A request for a previous model ID such as `claude-opus-5-5` runs the latest model of its family, and only the log said so. `pass` hands the ID to the CLI unchanged; `reject` answers 400. The default, `redirect`, is the behaviour until now. An unknown value refuses to boot. `opus`, `sonnet` and `haiku` still mean the latest, and `GET /v1/models` is unchanged. Class B.1: OpenAI `model` request parameter, authorized by ADR 0006.
+- **`OCP_LEGACY_MODELS`: keep a pinned model version pinned (#572, requested by @shahvirb).** A request for a previous model ID such as `claude-opus-5-5` runs the latest model of its family, and only the log said so. `pass` hands the ID to the CLI unchanged; `reject` answers 400. The default, `redirect`, is the behaviour until now. An unknown value refuses to boot. `opus`, `sonnet` and `haiku` still mean the latest, and `GET /v1/models` is unchanged. `ocp connect`, `ocp-connect` and the plugin's `/ocp test` now use the aliases instead of previous IDs, which `reject` would refuse. Class B.1: OpenAI `model` request parameter, authorized by ADR 0006.
 
 ## v3.47.2 — 2026-12-26
 

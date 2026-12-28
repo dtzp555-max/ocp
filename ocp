@@ -790,7 +790,7 @@ PYEOF
 
   # Step 8: Quick smoke test — send a minimal chat completion
   echo "  Running smoke test..."
-  local chat_payload='{"model":"claude-haiku-4-5-20251001","messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":10}'
+  local chat_payload='{"model":"haiku","messages":[{"role":"user","content":"Reply with OK only."}],"max_tokens":10}'
   # #300, sites 4 and 5. The issue enumerated the two /v1/models steps; these two were found by
   # the guard added with this change rather than by reading, which is the whole argument for
   # having the guard — three prior enumeration passes (#261, #273, #278) each believed they had
