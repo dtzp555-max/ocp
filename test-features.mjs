@@ -10086,6 +10086,65 @@ ltTest("integration: a legacyAlias shares ONE cache slot with its canonical targ
   } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
 });
 
+// #572: OCP_LEGACY_MODELS. The observable is the --model the spawned CLI receives, not what the response echoes.
+import { parseLegacyModels as lmParse, buildModelMap as lmMap } from "./lib/model-map.mjs";
+
+test("#572: parseLegacyModels defaults to redirect and refuses an unknown value", () => {
+  for (const v of [undefined, "", "  "]) assert.equal(lmParse(v), "redirect");
+  for (const v of ["redirect", "pass", "reject"]) assert.equal(lmParse(v), v);
+  for (const v of ["PASS", "passthrough", "1"]) assert.throws(() => lmParse(v), /OCP_LEGACY_MODELS: unknown value/);
+});
+
+test("#572: buildModelMap changes only the previous ids; current ids and aliases are the same in every mode", () => {
+  const cfg = { models: [{ id: "m-2" }], aliases: { m: "m-2" }, legacyAliases: { "m-1": "m-2" } };
+  assert.deepEqual(lmMap(cfg, "redirect"), { "m-2": "m-2", m: "m-2", "m-1": "m-2" });
+  assert.deepEqual(lmMap(cfg, "pass"), { "m-2": "m-2", m: "m-2", "m-1": "m-1" });
+  assert.deepEqual(lmMap(cfg, "reject"), { "m-2": "m-2", m: "m-2" });
+});
+
+ltTest("integration (#572): OCP_LEGACY_MODELS decides which --model a previous id spawns; the alias and /v1/models do not move", async () => {
+  if (!LT_POSIX) return;
+  const spot = JSON.parse(_ltRead(join(import.meta.dirname, "models.json"), "utf8"));
+  const [legacy, latest] = Object.entries(spot.legacyAliases).find(([, to]) => to === spot.aliases.opus);
+  assert.notEqual(legacy, latest);
+  for (const [mode, expected] of [["", latest], ["pass", legacy], ["reject", null]]) {
+    const dir = ltMkdir(); const fake = ltFake(dir); const argv = join(dir, "argv.txt");
+    const { child, buf, port } = await ltBootFresh({ CLAUDE_BIN: fake, CLAUDE_CACHE_TTL: "60000", ARGV_CAPTURE: argv, OCP_LEGACY_MODELS: mode }, dir);
+    try {
+      assert.ok(await ltWait(() => buf.out.includes("listening on")), `did not start: ${buf.err.slice(0, 200)}`);
+      // the same question under both names, cache on: under pass they must not share an answer
+      const ran = async (model) => {
+        _ltRm(argv, { force: true });
+        const r = await ltPostStatus(port, { model, messages: [{ role: "user", content: "legacy-mode-probe" }] });
+        const a = ltArgvCalls(argv).map((s) => s.trim());
+        return { ...r, model: a.includes("--model") ? a[a.indexOf("--model") + 1] : null };
+      };
+      const alias = await ran("opus");
+      assert.equal(alias.status, 200, alias.text); assert.equal(alias.model, latest, `mode "${mode}": the alias runs the latest`);
+      const old = await ran(legacy);
+      if (mode === "") { assert.equal(old.status, 200); assert.equal(old.model, null, "redirect: the same model, so the alias's cached answer"); }
+      if (mode === "pass") { assert.equal(old.status, 200, old.text); assert.equal(old.model, expected, "pass: the CLI gets the id as sent"); }
+      if (mode === "reject") {
+        assert.equal(old.status, 400); assert.equal(old.model, null, "nothing was spawned");
+        assert.match(JSON.parse(old.text).error.message, /is a previous version.*OCP_LEGACY_MODELS=reject/);
+        assert.match((await ltPostStatus(port, { model: "no-such-model", messages: [{ role: "user", content: "x" }] })).text, /Unknown model: no-such-model/);
+      }
+      const list = await (await fetch(`http://127.0.0.1:${port}/v1/models`)).json();
+      assert.deepEqual(list.data.map((m) => m.id).sort(), spot.models.map((m) => m.id).sort());
+      if (mode) assert.ok(await ltWait(() => buf.out.includes(`(OCP_LEGACY_MODELS=${mode})`)), ltDiag(buf));
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "legacy-models-loop", 5000); _ltRmRetry(dir); }
+  }
+});
+
+ltTest("integration (#572): an unknown OCP_LEGACY_MODELS value refuses to boot", async () => {
+  if (!LT_POSIX) return;
+  const dir = ltMkdir(); const { child, buf } = ltBoot({ CLAUDE_BIN: ltFake(dir), OCP_LEGACY_MODELS: "passthru" }, dir);
+  try {
+    assert.ok(await ltWait(() => buf.exit != null), "must exit");
+    assert.equal(buf.exit, 1); assert.match(buf.err, /OCP_LEGACY_MODELS: unknown value "passthru"/);
+  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+});
+
 ltTest("integration: a config change invalidates the STRUCTURED cache too (closes the #177 gap)", async () => {
   if (!LT_POSIX) return;
   const dir = ltMkdir(); const fake = ltFakeJson(dir); const counter = join(dir, "spawns.txt");
@@ -35250,7 +35309,7 @@ ltTest("integration (ADR 0029): the child never starts in the real HOME: neither
       const r = await wtMcp(port, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "web_search", arguments: { query: "ocp" } } });
       assert.equal(r.body.result.isError, true, JSON.stringify(r.body));
       assert.equal(wtLog(log).filter((e) => e.argv?.[0] === "mcp").length, 0, "no `claude mcp serve` was started");
-    } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "mcp-real-home-loop", 5000); _ltRmRetry(dir); }
   }
 });
 
@@ -35293,7 +35352,7 @@ ltTest("integration (ADR 0029): no path of the OCP host reaches the client, from
       }
       else assert.equal(text, `fake WebFetch {"url":"https://example.org/a.pdf","prompt":"x"} [also saved to ${WT_HIDDEN}] [also saved to ${WT_HIDDEN}]`);
       assert.ok(!text.includes(dir), text);
-    } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+    } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "mcp-host-path-loop", 5000); _ltRmRetry(dir); }
   }
 });
 
@@ -35306,7 +35365,7 @@ ltTest("integration (ADR 0029): without OCP_WEB_TOOLS there is no /mcp and no ch
     assert.equal((await wtMcp(port, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status, 404);
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(wtLog(log).filter((e) => e.argv?.[0] === "mcp").length, 0, "no `claude mcp serve` was started");
-  } finally { child.kill("SIGKILL"); _ltRmRetry(dir); }
+  } finally { child.kill("SIGKILL"); await ltDrain(() => buf.closed, "mcp-off", 5000); _ltRmRetry(dir); }
   const dir2 = ltMkdir(); const fake2 = wtFake(dir2);
   const boot = ltBoot({ CLAUDE_BIN: fake2, WT_LOG: join(dir2, "wt.log"), OCP_WEB_TOOLS: "WebSearch,Bash" }, dir2);
   try {

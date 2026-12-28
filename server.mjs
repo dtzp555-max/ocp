@@ -25,6 +25,8 @@
  *   OCP_TUI_MAX_CONCURRENT       — max concurrent interactive TUI turns, TUI-mode path (default: 2)
  *   OCP_TUI_POOL_SIZE            — pre-booted warm `claude` panes held for TUI-mode (default: 0 = off;
  *                                  max 32). Each is a live idle process; cuts ~3-4s per request.
+ *   OCP_LEGACY_MODELS            — a request for a previous model id: "redirect" to the family's latest
+ *                                  (default), "pass" the id to the CLI unchanged, or "reject" it with 400 (#572)
  *   OCP_WEB_TOOLS                — Claude Code tools served as MCP tools at POST /mcp: "WebSearch",
  *                                  "WebFetch" or both, comma-separated (default: unset = no /mcp endpoint).
  *                                  One long-lived `claude mcp serve` child answers every call (ADR 0029).
@@ -72,6 +74,7 @@ import { parseWebTools, CliMcpChild, handleMcpPost, hostPathHider } from "./lib/
 import { classifyCapabilityProbe, capabilityBootError } from "./lib/claude-capability.mjs";
 import { hasImageContent, buildImageBlocks, buildStreamJsonInput, MultimodalError } from "./lib/multimodal.mjs";
 import { parsePositiveInt } from "./lib/env.mjs";
+import { parseLegacyModels, buildModelMap } from "./lib/model-map.mjs";
 import { appendOperatorPrompt, promptCharBudgetFor, fallbackPromptCharBudget, resolveGlobalPromptCharOverride, selectPromptWrapper, localToolsSafetyError, fitPromptToBudget, PromptTooLargeError } from "./lib/prompt.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -1247,12 +1250,13 @@ const _BREAKER_DISABLED_NOTE = "disabled";
 
 // ── Model mapping ───────────────────────────────────────────────────────
 // Maps request model IDs and aliases to canonical claude CLI model IDs.
-// Derived from models.json (single source of truth).
-const MODEL_MAP = Object.fromEntries([
-  ...modelsConfig.models.map(m => [m.id, m.id]),
-  ...Object.entries(modelsConfig.aliases),
-  ...Object.entries(modelsConfig.legacyAliases),
-]);
+// Derived from models.json (single source of truth); OCP_LEGACY_MODELS decides the previous ids (#572).
+let LEGACY_MODELS;
+try { LEGACY_MODELS = parseLegacyModels(process.env.OCP_LEGACY_MODELS); } catch (e) {
+  console.error(`FATAL: ${e.message}\n  Refusing to start.`);
+  process.exit(1);
+}
+const MODEL_MAP = buildModelMap(modelsConfig, LEGACY_MODELS);
 
 const MODELS = modelsConfig.models.map(m => ({ id: m.id, name: m.displayName }));
 
@@ -4778,6 +4782,9 @@ async function handleChatCompletions(req, res) {
 
   // Validate model against known models
   if (!VALID_MODELS.has(model)) {
+    if (Object.hasOwn(modelsConfig.legacyAliases, model)) { // only under OCP_LEGACY_MODELS=reject
+      return jsonResponse(res, 400, { error: { message: `Model ${model} is a previous version, and this server refuses those (OCP_LEGACY_MODELS=reject). Valid models: ${[...VALID_MODELS].join(", ")}`, type: "invalid_request_error" } });
+    }
     return jsonResponse(res, 400, { error: { message: `Unknown model: ${model}. Valid models: ${[...VALID_MODELS].join(", ")}`, type: "invalid_request_error" } });
   }
 
@@ -6222,6 +6229,7 @@ server.listen(PORT, BIND_ADDRESS, () => {
   _listening = true;
   const bindMsg = BIND_ADDRESS === "0.0.0.0" ? `http://0.0.0.0:${PORT} (LAN mode)` : `http://127.0.0.1:${PORT}`;
   console.log(`openclaw-claude-proxy v${VERSION} listening on ${bindMsg}`);
+  if (LEGACY_MODELS !== "redirect") console.log(`Previous model ids: ${LEGACY_MODELS === "pass" ? "passed to the CLI unchanged" : "refused"} (OCP_LEGACY_MODELS=${LEGACY_MODELS})`);
   if (webToolsChild) {
     console.log(`Web tools at POST /mcp: ${[...WEB_TOOLS].join(", ")} (OCP_WEB_TOOLS)`);
     // Start the child now, so the first call does not pay for it. A failure is logged and retried on the next call.
